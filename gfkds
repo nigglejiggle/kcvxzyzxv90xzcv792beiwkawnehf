@@ -326,16 +326,6 @@ function Ui.IsController(Input)
 	return Type ~= nil and string.match(Type.Name, "^Gamepad%d+$") ~= nil
 end
 
-function Ui.InputId(Input)
-	local Type = Input.UserInputType
-	if Type == Enum.UserInputType.Keyboard or Ui.IsController(Input) then
-		return Input.KeyCode
-	elseif Type == Enum.UserInputType.Touch then
-		return Input
-	end
-	return Type
-end
-
 function Ui.IsControllerButton(Input)
 	if not Ui.IsController(Input) then
 		return false
@@ -2076,16 +2066,7 @@ function MacLib:Window(Settings)
 		end
 	end)
 
-	Layout.Controller.HeldInputs = {}
-	Layout:Connect(UserInputService.InputBegan, function(Input)
-		Layout.Controller.HeldInputs[Ui.InputId(Input)] = Input
-	end)
-	Layout:Connect(UserInputService.InputEnded, function(Input)
-		Layout.Controller.HeldInputs[Ui.InputId(Input)] = nil
-	end)
-
 	Layout:Connect(UserInputService.WindowFocusReleased, function()
-		table.clear(Layout.Controller.HeldInputs)
 		if Layout.ActiveDrag then
 			Layout.ActiveDrag.Cancelled = true
 			Layout:EndDrag()
@@ -3723,12 +3704,12 @@ function MacLib:Window(Settings)
 					keybindName.Position = UDim2.fromScale(0, 0.5)
 					keybindName.Parent = keybind
 
-					local binderBox = Instance.new("TextBox")
+					local binderBox = Instance.new("TextButton")
 					binderBox.Name = "BinderBox"
-					binderBox.CursorPosition = -1
+					binderBox.AutoButtonColor = false
+					binderBox.Selectable = false
 					binderBox.FontFace = Font.new(assets.interFont)
-					binderBox.PlaceholderText = "..."
-					binderBox.Text = ""
+					binderBox.Text = "..."
 					binderBox.TextColor3 = Color3.fromRGB(255, 255, 255)
 					binderBox.TextSize = 12
 					binderBox.TextTransparency = 0.1
@@ -3767,36 +3748,24 @@ function MacLib:Window(Settings)
 
 					binderBox.Parent = keybind
 
-					local focused
 					local isBinding = false
-					local reset = false
 					local binded = KeybindFunctions.Settings.Default
-
-					local function resetFocusState()
-						focused = false
-						isBinding = false
-						binderBox:ReleaseFocus()
-					end
-
-					if binded then
-						binderBox.Text = binded.Name
-					end
-
 					local BindingConnection
-					local ReleaseConnection
 					local BindingToken = {}
+
+					local function UpdateBindingText()
+						binderBox.Text = (not isBinding and binded) and binded.Name or "..."
+					end
+					UpdateBindingText()
 
 					local function StopBinding()
 						if BindingConnection then
 							Layout:Disconnect(BindingConnection)
 							BindingConnection = nil
 						end
-						if ReleaseConnection then
-							Layout:Disconnect(ReleaseConnection)
-							ReleaseConnection = nil
-						end
 						isBinding = false
 						BindingToken = {}
+						UpdateBindingText()
 						local C = Layout.Controller
 						if C.Binding == KeybindFunctions then
 							C.Binding = nil
@@ -3807,119 +3776,75 @@ function MacLib:Window(Settings)
 						end
 					end
 
-					local function StartBinding(FocusInput, Controller)
+					local function StartBinding()
+						if isBinding or Layout.Destroyed then
+							return
+						end
 						local C = Layout.Controller
 						if C.CancelBinding then
 							C.CancelBinding()
 						end
-						StopBinding()
 						isBinding = true
+						UpdateBindingText()
 						C.Binding = KeybindFunctions
-						C.Consumed = FocusInput
-						C.CancelBinding = function()
-							StopBinding()
-							resetFocusState()
-						end
+						C.CancelBinding = StopBinding
 						local Token = BindingToken
-						local OpeningInputs = {}
-						for Id in pairs(C.HeldInputs) do
-							OpeningInputs[Id] = true
-						end
-						if FocusInput then
-							OpeningInputs[Ui.InputId(FocusInput)] = true
-						end
-						local InitialCycle = true
-						task.defer(function()
-							InitialCycle = false
-						end)
-						ReleaseConnection = Layout:Connect(UserInputService.InputEnded, function(Input)
-							OpeningInputs[Ui.InputId(Input)] = nil
-						end, keybind)
-						BindingConnection = Layout:Connect(UserInputService.InputBegan, function(input)
-							local Id = Ui.InputId(input)
-							if input == FocusInput or OpeningInputs[Id] then
-								return
-							end
-							if InitialCycle then
-								OpeningInputs[Id] = true
-								return
-							end
-							local IsKeyboard = input.UserInputType == Enum.UserInputType.Keyboard
-							local IsMouse = input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.MouseButton2
-							local IsController = Ui.IsControllerButton(input) and KeybindFunctions.Settings.AllowController ~= false
+
+						BindingConnection = Layout:Connect(UserInputService.InputBegan, function(Input)
+							local IsKeyboard = Input.UserInputType == Enum.UserInputType.Keyboard
+							local IsMouse = Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.MouseButton2
+							local IsController = Ui.IsControllerButton(Input) and KeybindFunctions.Settings.AllowController ~= false
+
 							if not IsKeyboard and not IsMouse and not IsController then
-								if input.UserInputType == Enum.UserInputType.Touch and not Ui.Contains(binderBox, input) then
+								if Input.UserInputType == Enum.UserInputType.Touch and not Ui.Contains(binderBox, Input) then
 									StopBinding()
-									resetFocusState()
 								end
 								return
 							end
 
+							Layout.LastBindingInput = Input
 							if IsController then
-								C.Consumed = input
+								C.Consumed = Input
 							end
 							local Blacklist = KeybindFunctions.Settings.Blacklist
-							if type(Blacklist) == "table" and (table.find(Blacklist, input.KeyCode) or table.find(Blacklist, input.UserInputType)) then
+							if type(Blacklist) == "table" and (table.find(Blacklist, Input.KeyCode) or table.find(Blacklist, Input.UserInputType)) then
 								StopBinding()
-								resetFocusState()
 								return
 							end
 
-							if IsKeyboard or IsController then
-								binded = input.KeyCode
-								binderBox.Text = input.KeyCode.Name
-							else
-								binded = input.UserInputType
-								binderBox.Text = input.UserInputType.Name
-							end
-
-							reset = true
-							Layout.LastBindingInput = input
+							binded = IsMouse and Input.UserInputType or Input.KeyCode
 							StopBinding()
-							resetFocusState()
 							if KeybindFunctions.Settings.onBinded then
 								KeybindFunctions.Settings.onBinded(binded)
 							end
-						end, keybind)
+						end)
+
 						if C.UpdateCapture then
 							C.UpdateCapture()
 						end
-						if Controller then
-							task.delay(10, function()
-								if not Layout.Destroyed and isBinding and BindingToken == Token then
-									StopBinding()
-									resetFocusState()
-								end
-							end)
-						end
-					end
 
-					binderBox.InputBegan:Connect(function(Input)
-						if Ui.IsPress(Input) or Input.UserInputType == Enum.UserInputType.Keyboard or Ui.IsControllerButton(Input) then
-							Layout.Controller.HeldInputs[Ui.InputId(Input)] = Input
-						end
-					end)
-
-					binderBox.Focused:Connect(function(FocusInput)
-						focused = true
-						StartBinding(FocusInput, false)
-					end)
-
-					Layout:AddController(keybind, function(Input)
-						StartBinding(Input, true)
-					end)
-
-					binderBox.FocusLost:Connect(function()
-						focused = false
-						task.defer(function()
-							if not focused and isBinding then
+						task.delay(10, function()
+							if not Layout.Destroyed and isBinding and BindingToken == Token then
 								StopBinding()
 							end
 						end)
+					end
+
+					binderBox.Activated:Connect(function()
+						StartBinding()
+					end)
+
+					Layout:AddController(keybind, function()
+						StartBinding()
+					end, { ActivateOnRelease = true })
+
+					Layout:Connect(keybind.Destroying, function()
+						if isBinding then
+							StopBinding()
+						end
 					end)
 
 					binderBox.AutomaticSize = Enum.AutomaticSize.None
-					binderBox.ClearTextOnFocus = false
 					Layout:Row(keybind, keybindName, binderBox, {
 						Stackable = true,
 						Input = true,
@@ -3927,24 +3852,18 @@ function MacLib:Window(Settings)
 						Height = 25,
 						TouchHeight = 36,
 						GetWidth = function(Width)
-							local Text = binderBox.Text ~= "" and binderBox.Text or binderBox.PlaceholderText
-							return math.min(Width, math.max(41, math.ceil(Layout:Measure(binderBox, nil, Text).X) + 16))
+							return math.min(Width, math.max(41, math.ceil(Layout:Measure(binderBox, nil, binderBox.Text).X) + 16))
 						end,
 					})
-					Layout:Watch(keybind, binderBox, { "Text", "PlaceholderText", "TextSize" })
+					Layout:Watch(keybind, binderBox, { "Text", "TextSize" })
 
 					Layout:Connect(UserInputService.InputBegan, function(inp)
-						if isBinding then
-							return
-						end
-						if Layout.LastBindingInput == inp then
-							reset = false
+						local C = Layout.Controller
+						if C.Binding or Layout.LastBindingInput == inp then
 							return
 						end
 						local Typing = UserInputService:GetFocusedTextBox() ~= nil
-						local C = Layout.Controller
 						local Navigating = C.Active and Ui.IsController(inp) and (C.NavigationKeys and C.NavigationKeys[inp.KeyCode])
-						reset = false
 						if not Navigating and binded ~= nil and not Typing and (inp.KeyCode == binded or inp.UserInputType == binded) then
 							if KeybindFunctions.Settings.Callback then
 								KeybindFunctions.Settings.Callback(binded)
@@ -3952,13 +3871,11 @@ function MacLib:Window(Settings)
 							if KeybindFunctions.Settings.onBindHeld then
 								KeybindFunctions.Settings.onBindHeld(true, binded)
 							end
-						else
-							reset = false
 						end
 					end, keybind)
 
 					Layout:Connect(UserInputService.InputEnded, function(inp)
-						if not focused and not isBinding and binded ~= nil then
+						if not isBinding and binded ~= nil then
 							if inp.KeyCode == binded or inp.UserInputType == binded then
 								if Settings.onBindHeld then
 									Settings.onBindHeld(false, binded)
@@ -3968,13 +3885,19 @@ function MacLib:Window(Settings)
 					end, keybind)
 
 					function KeybindFunctions:Bind(Key)
+						if isBinding then
+							StopBinding()
+						end
 						binded = Key
-						binderBox.Text = Key.Name
+						UpdateBindingText()
 					end
 
 					function KeybindFunctions:Unbind()
+						if isBinding then
+							StopBinding()
+						end
 						binded = nil
-						binderBox.Text = ""
+						UpdateBindingText()
 					end
 
 					function KeybindFunctions:GetBind()
@@ -7934,6 +7857,7 @@ function MacLib:Window(Settings)
 
 		function C.Stop()
 			C.Active = false
+			C.ReleaseActivation = nil
 			C.Editing = false
 			C.Held = nil
 			C.Dropdown = nil
@@ -8134,13 +8058,17 @@ function MacLib:Window(Settings)
 					C.Dropdown.Choose()
 				elseif C.Current and C.Current.Activate then
 					local Entry = C.Current
-					task.spawn(function()
-						Entry.Activate(Input)
-						if C.Active and not Layout.Destroyed then
-							C.Sync()
-							C.Draw()
-						end
-					end)
+					if Entry.ActivateOnRelease then
+						C.ReleaseActivation = Entry
+					else
+						task.spawn(function()
+							Entry.Activate(Input)
+							if C.Active and not Layout.Destroyed then
+								C.Sync()
+								C.Draw()
+							end
+						end)
+					end
 				end
 			elseif Key == Enum.KeyCode.ButtonB then
 				if C.Editing then
@@ -8213,6 +8141,20 @@ function MacLib:Window(Settings)
 			if not Ui.IsController(Input) then
 				return
 			end
+			if Input.KeyCode == Enum.KeyCode.ButtonA and C.ReleaseActivation then
+				local Entry = C.ReleaseActivation
+				C.ReleaseActivation = nil
+				if C.Active and windowState and not C.Binding and C.Current == Entry and C.Visible(Entry) then
+					task.spawn(function()
+						Entry.Activate()
+						if C.Active and not Layout.Destroyed then
+							C.Sync()
+							C.Draw()
+						end
+					end)
+				end
+			end
+
 			if Directions[Input.KeyCode] then
 				C.Held = nil
 			elseif Input.KeyCode == Enum.KeyCode.Thumbstick1 then
