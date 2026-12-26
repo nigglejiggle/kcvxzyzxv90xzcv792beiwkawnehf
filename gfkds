@@ -1402,6 +1402,9 @@ function MacLib:Window(Settings)
 	do
 		local StartPointer, StartCenter
 		local function DragWindow(Input, Started)
+			if Layout.Locked then
+				return
+			end
 			if Started then
 				StartPointer = Ui.Pointer(Input)
 				local Position = base.Position
@@ -1565,6 +1568,59 @@ function MacLib:Window(Settings)
 		}, Reopen)
 
 		Layout.Reopen = Reopen
+		local LockButton = Ui.Create("TextButton", {
+			Name = "MobileLock",
+			Text = "Lock",
+			TextSize = 13,
+			BackgroundColor3 = Color3.fromRGB(15, 15, 15),
+			BackgroundTransparency = 0.05,
+			AnchorPoint = Vector2.zero,
+			Size = UDim2.fromOffset(56, 46),
+			Visible = false,
+			ZIndex = 50,
+		}, macLib)
+		Ui.Corner(LockButton, 10)
+		Ui.Create("UIStroke", {
+			Color = Color3.fromRGB(255, 255, 255),
+			Transparency = 0.8,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}, LockButton)
+		if type(Settings.MobileButtonText) == "string" then
+			Reopen.Text = Settings.MobileButtonText
+		end
+		Reopen.Active = true
+		LockButton.Active = true
+		Layout.MobileButtons = {
+			{ Button = Reopen, InitialX = 12 },
+			{ Button = LockButton, InitialX = 66 },
+		}
+
+		function Layout:PlaceMobileButtons()
+			local Screen = self.Screen
+			if Screen.X <= 0 or Screen.Y <= 0 then
+				return
+			end
+			for _, Entry in ipairs(self.MobileButtons) do
+				local Button = Entry.Button
+				local Width = Button.Size.X.Offset
+				local Height = Button.Size.Y.Offset
+				local MaxX = math.max(0, Screen.X - Width)
+				local MaxY = math.max(0, Screen.Y - Height)
+				local X, Y
+				if Entry.Relative then
+					X = Entry.Relative.X * MaxX
+					Y = Entry.Relative.Y * MaxY
+				else
+					X = Screen.X - Width - Entry.InitialX
+					Y = 12
+				end
+				X = math.clamp(X, 0, MaxX)
+				Y = math.clamp(Y, 0, MaxY)
+				Ui.Set(Button, "AnchorPoint", Vector2.zero)
+				Ui.Set(Button, "Position", UDim2.fromOffset(X, Y))
+			end
+		end
+
 		Layout.CompactMinimize = CompactMinimize
 		Layout.CompactExit = CompactExit
 		Layout.Backdrop = Backdrop
@@ -1630,8 +1686,13 @@ function MacLib:Window(Settings)
 		end
 
 		function Layout:UpdateVisibility()
+			local Show = self.Touch or self.Compact
+			if Settings.ShowMobileButtons ~= nil then
+				Show = Settings.ShowMobileButtons == true
+			end
 			local Hidden = windowState == false
-			Ui.Set(Reopen, "Visible", Hidden and (self.Touch or self.Compact))
+			Ui.Set(Reopen, "Visible", Show or (Hidden and (self.Touch or self.Compact)))
+			Ui.Set(LockButton, "Visible", Show and not Hidden)
 		end
 
 		function Layout:UpdateWindow()
@@ -1781,6 +1842,7 @@ function MacLib:Window(Settings)
 			Ui.Set(globalSettings, "Position", UDim2.fromOffset(SettingsX, math.min(Top, math.max(8, Height - 180))))
 			Ui.Set(globalSettings, "ZIndex", 40)
 
+			self:PlaceMobileButtons()
 			self:UpdateVisibility()
 
 			if Changed then
@@ -1796,8 +1858,60 @@ function MacLib:Window(Settings)
 		Layout:Connect(Backdrop.Activated, function()
 			Layout:SetDrawer(false)
 		end)
+		for _, Entry in ipairs(Layout.MobileButtons) do
+			local Button = Entry.Button
+			Layout:Drag(Button, function(Input, Started)
+				if Started then
+					Entry.Start = Ui.Pointer(Input)
+					Entry.Origin = Vector2.new(Button.Position.X.Offset, Button.Position.Y.Offset)
+					Entry.Moved = false
+					return
+				end
+				if not Entry.Start then
+					return
+				end
+				local Delta = Ui.Pointer(Input) - Entry.Start
+				if not Entry.Moved and Delta.Magnitude < 8 then
+					return
+				end
+				Entry.Moved = true
+				local MaxX = math.max(0, Layout.Screen.X - Button.Size.X.Offset)
+				local MaxY = math.max(0, Layout.Screen.Y - Button.Size.Y.Offset)
+				local X = math.clamp(Entry.Origin.X + Delta.X, 0, MaxX)
+				local Y = math.clamp(Entry.Origin.Y + Delta.Y, 0, MaxY)
+				Entry.Relative = Vector2.new(MaxX > 0 and X / MaxX or 0, MaxY > 0 and Y / MaxY or 0)
+				Ui.Set(Button, "Position", UDim2.fromOffset(X, Y))
+			end, function(Cancelled)
+				if Entry.Moved or Cancelled then
+					Entry.Suppress = true
+				end
+				Entry.Start = nil
+			end, {
+				Filter = function()
+					Entry.Suppress = false
+					Entry.Moved = false
+					return true
+				end,
+			})
+		end
+
 		Layout:Connect(Reopen.Activated, function()
-			WindowFunctions:SetState(true)
+			local Entry = Layout.MobileButtons[1]
+			if Entry.Suppress or Entry.Moved then
+				Entry.Suppress = false
+				return
+			end
+			WindowFunctions:SetState(not WindowFunctions:GetState())
+		end)
+
+		Layout:Connect(LockButton.Activated, function()
+			local Entry = Layout.MobileButtons[2]
+			if Entry.Suppress or Entry.Moved then
+				Entry.Suppress = false
+				return
+			end
+			Layout.Locked = not Layout.Locked
+			LockButton.Text = Layout.Locked and "Unlock" or "Lock"
 		end)
 		Layout:Connect(CompactMinimize.Activated, function()
 			WindowFunctions:SetState(false)
@@ -7083,6 +7197,11 @@ function MacLib:Window(Settings)
 
 	function WindowFunctions:GetState()
 		return windowState
+	end
+
+	function WindowFunctions:SetMobileButtons(State)
+		Settings.ShowMobileButtons = State
+		Layout:UpdateVisibility()
 	end
 
 	local onUnloadCallback
