@@ -326,6 +326,16 @@ function Ui.IsController(Input)
 	return Type ~= nil and string.match(Type.Name, "^Gamepad%d+$") ~= nil
 end
 
+function Ui.InputId(Input)
+	local Type = Input.UserInputType
+	if Type == Enum.UserInputType.Keyboard or Ui.IsController(Input) then
+		return Input.KeyCode
+	elseif Type == Enum.UserInputType.Touch then
+		return Input
+	end
+	return Type
+end
+
 function Ui.IsControllerButton(Input)
 	if not Ui.IsController(Input) then
 		return false
@@ -2066,7 +2076,16 @@ function MacLib:Window(Settings)
 		end
 	end)
 
+	Layout.Controller.HeldInputs = {}
+	Layout:Connect(UserInputService.InputBegan, function(Input)
+		Layout.Controller.HeldInputs[Ui.InputId(Input)] = Input
+	end)
+	Layout:Connect(UserInputService.InputEnded, function(Input)
+		Layout.Controller.HeldInputs[Ui.InputId(Input)] = nil
+	end)
+
 	Layout:Connect(UserInputService.WindowFocusReleased, function()
+		table.clear(Layout.Controller.HeldInputs)
 		if Layout.ActiveDrag then
 			Layout.ActiveDrag.Cancelled = true
 			Layout:EndDrag()
@@ -3764,12 +3783,17 @@ function MacLib:Window(Settings)
 					end
 
 					local BindingConnection
+					local ReleaseConnection
 					local BindingToken = {}
 
 					local function StopBinding()
 						if BindingConnection then
 							Layout:Disconnect(BindingConnection)
 							BindingConnection = nil
+						end
+						if ReleaseConnection then
+							Layout:Disconnect(ReleaseConnection)
+							ReleaseConnection = nil
 						end
 						isBinding = false
 						BindingToken = {}
@@ -3797,8 +3821,27 @@ function MacLib:Window(Settings)
 							resetFocusState()
 						end
 						local Token = BindingToken
+						local OpeningInputs = {}
+						for Id in pairs(C.HeldInputs) do
+							OpeningInputs[Id] = true
+						end
+						if FocusInput then
+							OpeningInputs[Ui.InputId(FocusInput)] = true
+						end
+						local InitialCycle = true
+						task.defer(function()
+							InitialCycle = false
+						end)
+						ReleaseConnection = Layout:Connect(UserInputService.InputEnded, function(Input)
+							OpeningInputs[Ui.InputId(Input)] = nil
+						end, keybind)
 						BindingConnection = Layout:Connect(UserInputService.InputBegan, function(input)
-							if input == FocusInput then
+							local Id = Ui.InputId(input)
+							if input == FocusInput or OpeningInputs[Id] then
+								return
+							end
+							if InitialCycle then
+								OpeningInputs[Id] = true
 								return
 							end
 							local IsKeyboard = input.UserInputType == Enum.UserInputType.Keyboard
@@ -3850,6 +3893,12 @@ function MacLib:Window(Settings)
 							end)
 						end
 					end
+
+					binderBox.InputBegan:Connect(function(Input)
+						if Ui.IsPress(Input) or Input.UserInputType == Enum.UserInputType.Keyboard or Ui.IsControllerButton(Input) then
+							Layout.Controller.HeldInputs[Ui.InputId(Input)] = Input
+						end
+					end)
 
 					binderBox.Focused:Connect(function(FocusInput)
 						focused = true
