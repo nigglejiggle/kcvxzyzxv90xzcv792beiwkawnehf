@@ -241,6 +241,86 @@ function Ui.Measure(Object, Width, Text, Layout)
 	return Cached.Fallback
 end
 
+function Ui.DecimalPlaces(Value)
+	Value = tonumber(Value)
+	if not Ui.IsNumber(Value) then
+		return nil
+	end
+	return math.clamp(math.floor(Value), 0, 10)
+end
+
+function Ui.CleanNumber(Value)
+	if Value == 0 then
+		return 0
+	end
+	return tonumber(string.format("%.14g", Value)) or Value
+end
+
+function Ui.SliderRounding(Config)
+	local Increment = tonumber(Config.Increment)
+	if not Ui.IsNumber(Increment) or Increment <= 0 then
+		Increment = tonumber(Config.Step)
+	end
+	if not Ui.IsNumber(Increment) or Increment <= 0 then
+		Increment = nil
+	end
+	if Config.Decimals == false and not Increment then
+		return nil, nil
+	end
+	local Decimals = Ui.DecimalPlaces(Config.Decimals)
+	if Decimals == nil then
+		Decimals = Ui.DecimalPlaces(Config.Precision)
+	end
+	if Decimals == nil and not Increment then
+		local Method = Config.DisplayMethod
+		if Method == "Round" or Method == "Percent" then
+			Decimals = 0
+		elseif Method == "Tenths" then
+			Decimals = 1
+		elseif Method == "Hundredths" then
+			Decimals = 2
+		end
+	end
+	return Increment, Decimals
+end
+
+function Ui.RoundSlider(Config, Value, Minimum, Maximum)
+	local Increment, Decimals = Ui.SliderRounding(Config)
+	if Increment then
+		local Steps = (Value - Minimum) / Increment
+		if Ui.IsNumber(Steps) then
+			Value = Ui.CleanNumber(Minimum + math.round(Steps) * Increment)
+		end
+	elseif Decimals ~= nil then
+		local Multiplier = 10 ^ Decimals
+		if Config.DisplayMethod == "Percent" then
+			local Range = Maximum - Minimum
+			if Range > 0 then
+				local Percentage = (Value - Minimum) / Range * 100
+				Percentage = math.round(Percentage * Multiplier) / Multiplier
+				Value = Ui.CleanNumber(Minimum + Percentage / 100 * Range)
+			end
+		else
+			local Scaled = Value * Multiplier
+			if Ui.IsNumber(Scaled) then
+				Value = Ui.CleanNumber(math.round(Scaled) / Multiplier)
+			end
+		end
+	end
+	return math.clamp(Value, Minimum, Maximum)
+end
+
+function Ui.EstimateHeight(Object, Width, Text)
+	local Plain = Ui.Plain(Object, Text)
+	local TextSize = math.max(1, Object.TextSize)
+	local Lines = 0
+	for Line in (Plain .. "\n"):gmatch("(.-)\n") do
+		local Length = (utf8.len(Line) or #Line) * TextSize * 0.55
+		Lines += math.max(1, math.ceil(Length / math.max(1, Width)))
+	end
+	return Lines * TextSize
+end
+
 function Ui.Create(Class, Properties, Parent)
 	local Object = Instance.new(Class)
 	if Object:IsA("GuiObject") then
@@ -2998,7 +3078,16 @@ function MacLib:Window(Settings)
 					end
 
 					local function FormatValue(Value)
-						return tostring(Settings.Prefix or "") .. ValueDisplayMethod(Value, SliderFunctions.Settings.Precision) .. tostring(Settings.Suffix or "")
+						local Config = SliderFunctions.Settings
+						local Decimals = Ui.DecimalPlaces(Config.Decimals)
+						local Precision = Decimals or Ui.DecimalPlaces(Config.Precision)
+						local Display
+						if Decimals ~= nil and (Config.DisplayMethod == "Hundredths" or Config.DisplayMethod == "Tenths") then
+							Display = string.format("%." .. Decimals .. "f", Value)
+						else
+							Display = ValueDisplayMethod(Value, Precision)
+						end
+						return tostring(Settings.Prefix or "") .. Display .. tostring(Settings.Suffix or "")
 					end
 
 					local function SetValue(val, ignorecallback)
@@ -3024,6 +3113,15 @@ function MacLib:Window(Settings)
 							end
 							Value = math.clamp(Value, Minimum, Maximum)
 							Ratio = Range > 0 and (Value - Minimum) / Range or 0
+						end
+
+						local Increment, Decimals = Ui.SliderRounding(SliderFunctions.Settings)
+						if Increment or Decimals ~= nil then
+							Value = Ui.RoundSlider(SliderFunctions.Settings, Value, Minimum, Maximum)
+							Ratio = Range > 0 and (Value - Minimum) / Range or 0
+							if typeof(val) == "Instance" and finalValue == Value then
+								return
+							end
 						end
 
 						finalValue = Value
@@ -3162,6 +3260,17 @@ function MacLib:Window(Settings)
 					end
 					function SliderFunctions:GetValue()
 						return finalValue
+					end
+					function SliderFunctions:UpdateDecimals(Decimals)
+						SliderFunctions.Settings.Decimals = Decimals
+						SliderFunctions.Settings.Increment = nil
+						SliderFunctions.Settings.Step = nil
+						SetValue(finalValue, true)
+					end
+					function SliderFunctions:UpdateIncrement(Increment)
+						SliderFunctions.Settings.Increment = Increment
+						SliderFunctions.Settings.Step = nil
+						SetValue(finalValue, true)
 					end
 
 					if Flag then
@@ -3734,28 +3843,266 @@ function MacLib:Window(Settings)
 						HeaderHeight = 38,
 						Height = 38,
 						Open = false,
+						Initialized = false,
+						Ordered = {},
+						Filtered = {},
+						Rows = {},
+						Sequence = 0,
+						OrderDirty = true,
+						FilterDirty = true,
+						ListHeight = 0,
+						ViewHeight = 0,
+						OptionWidth = 150,
 					}
 					local OptionsList = Ui.Create("ScrollingFrame", {
 						Name = "OptionsList",
 						BackgroundTransparency = 1,
 						BorderSizePixel = 0,
 						CanvasSize = UDim2.new(),
-						AutomaticCanvasSize = Enum.AutomaticSize.Y,
+						AutomaticCanvasSize = Enum.AutomaticSize.None,
 						ScrollingDirection = Enum.ScrollingDirection.Y,
 						ScrollBarThickness = 3,
 						ScrollBarImageTransparency = 0.5,
 						Size = UDim2.new(1, 0, 0, 0),
 						LayoutOrder = 1,
 					}, dropdownFrame)
-					local OptionsLayout = Ui.Create("UIListLayout", {
-						Padding = UDim.new(0, 5),
-						SortOrder = Enum.SortOrder.LayoutOrder,
-					}, OptionsList)
 					dropdownFrame.AutomaticSize = Enum.AutomaticSize.None
 					dropdownFrame.Size = UDim2.fromScale(1, 1)
 					dropdownFrame.Parent = dropdown
 
-					local function CalculateDropdownSize()
+					function DropdownState.Filter()
+						if DropdownState.OrderDirty then
+							local Ordered = {}
+							for _, Data in pairs(OptionObjs) do
+								table.insert(Ordered, Data)
+							end
+							table.sort(Ordered, function(A, B)
+								if A.Order ~= B.Order then
+									return A.Order < B.Order
+								end
+								return A.Sequence < B.Sequence
+							end)
+							DropdownState.Ordered = Ordered
+							DropdownState.OrderDirty = false
+							DropdownState.FilterDirty = true
+						end
+						if DropdownState.FilterDirty then
+							local Term = searchBox.Text:lower()
+							if Term == "" then
+								DropdownState.Filtered = DropdownState.Ordered
+							else
+								local Filtered = {}
+								for _, Data in ipairs(DropdownState.Ordered) do
+									if string.find(Data.Lower, Term, 1, true) ~= nil then
+										table.insert(Filtered, Data)
+									end
+								end
+								DropdownState.Filtered = Filtered
+							end
+							DropdownState.FilterDirty = false
+						end
+					end
+
+					function DropdownState.Style(Row, Animate)
+						local Data = Row.Data
+						local IsSelected = false
+						if Data then
+							if DropdownState.Lookup then
+								IsSelected = DropdownState.Lookup[Data.Value] == true
+							else
+								IsSelected = table.find(Selected, Data.Value) ~= nil
+							end
+						end
+						if Animate and Row.Selected == IsSelected then
+							return
+						end
+						if Row.Tweens then
+							for _, Previous in ipairs(Row.Tweens) do
+								Previous:Cancel()
+							end
+							Row.Tweens = nil
+						end
+						Row.Selected = IsSelected
+						local CheckSize = UDim2.new(Row.Checkmark.Size.X.Scale, IsSelected and 12 or -13, Row.Checkmark.Size.Y.Scale, Row.Checkmark.Size.Y.Offset)
+						local Transparency = IsSelected and 0.2 or 0.5
+						Ui.Set(Row.Checkmark, "TextTransparency", IsSelected and 0 or 1)
+						if Animate then
+							local Info = TweenInfo.new(0.2, Enum.EasingStyle.Quint)
+							local CheckTween = Tween(Row.Checkmark, Info, { Size = CheckSize })
+							local NameTween = Tween(Row.NameLabel, Info, { TextTransparency = Transparency })
+							Row.Tweens = { CheckTween, NameTween }
+							CheckTween:Play()
+							NameTween:Play()
+						else
+							Ui.Set(Row.Checkmark, "Size", CheckSize)
+							Ui.Set(Row.NameLabel, "TextTransparency", Transparency)
+						end
+					end
+
+					function DropdownState.UpdateSelectionVisuals(Animate)
+						if not DropdownState.Initialized or DropdownState.Batch then
+							return
+						end
+						local Lookup = {}
+						for _, Value in ipairs(Selected) do
+							Lookup[Value] = true
+						end
+						DropdownState.Lookup = Lookup
+						for _, Row in ipairs(DropdownState.Rows) do
+							if Row.Data then
+								DropdownState.Style(Row, Animate)
+							end
+						end
+						DropdownState.Lookup = nil
+					end
+
+					function DropdownState.Positions()
+						local Y = 0
+						local Filtered = DropdownState.Filtered
+						local MinimumHeight = Layout.Touch and 40 or 30
+						for Index, Data in ipairs(Filtered) do
+							Data.Y = Y
+							Data.Height = math.max(MinimumHeight, (Data.TextHeight or 13) + 10)
+							Y += Data.Height
+							if Index < #Filtered then
+								Y += 5
+							end
+						end
+						DropdownState.ListHeight = Y
+					end
+
+					function DropdownState.Render()
+						if not DropdownState.Initialized or Layout.Destroyed or DropdownState.Rendering then
+							return
+						end
+						DropdownState.Rendering = true
+						local Filtered = DropdownState.Filtered
+						local Count = #Filtered
+						local Scale = Ui.GetScale(OptionsList)
+						if not Ui.IsNumber(Scale) or Scale <= 0.0001 then
+							Scale = 1
+						end
+						local Canvas = OptionsList.CanvasPosition or Vector2.zero
+						local ViewHeight = DropdownState.ViewHeight
+						local MaximumOffset = math.max(0, DropdownState.ListHeight - ViewHeight)
+						local Offset = math.clamp(Canvas.Y / Scale, 0, MaximumOffset)
+
+						local First, Last = 1, 0
+						if Count > 0 then
+							local Low, High = 1, Count
+							First = Count
+							while Low <= High do
+								local Middle = math.floor((Low + High) / 2)
+								local Data = Filtered[Middle]
+								if Data.Y + Data.Height > Offset then
+									First = Middle
+									High = Middle - 1
+								else
+									Low = Middle + 1
+								end
+							end
+							Last = First
+							while Last < Count do
+								local Next = Filtered[Last + 1]
+								if Next.Y >= Offset + ViewHeight then
+									break
+								end
+								Last += 1
+							end
+							First = math.max(1, First - 2)
+							Last = math.min(Count, Last + 2)
+						end
+
+						local Rows = DropdownState.Rows
+						local Existing = {}
+						local Assigned = {}
+						for _, Row in ipairs(Rows) do
+							Row.Used = false
+							if Row.Data then
+								Existing[Row.Data] = Row
+							end
+						end
+						for Index = First, Last do
+							local Row = Existing[Filtered[Index]]
+							if Row and not Row.Used then
+								Row.Used = true
+								Assigned[Index] = Row
+							end
+						end
+						local Cursor = 1
+						local Lookup = {}
+						for _, Value in ipairs(Selected) do
+							Lookup[Value] = true
+						end
+						DropdownState.Lookup = Lookup
+						local Changed = false
+						for Index = First, Last do
+							local Data = Filtered[Index]
+							local Row = Assigned[Index]
+							if not Row then
+								while Cursor <= #Rows and Rows[Cursor].Used do
+									Cursor += 1
+								end
+								Row = Rows[Cursor] or DropdownState.CreateRow()
+								Row.Used = true
+								Cursor += 1
+							end
+							if Row.Data ~= Data then
+								Row.Data = Data
+								Ui.Set(Row.NameLabel, "Text", Data.Text)
+								DropdownState.Style(Row, false)
+							else
+								local IsSelected = Lookup[Data.Value] == true
+								if Row.Selected ~= IsSelected then
+									DropdownState.Style(Row, false)
+								end
+							end
+
+							if DropdownState.Large then
+								local TextHeight = math.ceil(Layout:Measure(Row.NameLabel, DropdownState.OptionWidth, Data.Text).Y)
+								if TextHeight ~= Data.TextHeight then
+									Data.TextHeight = TextHeight
+									Changed = true
+								end
+							end
+							Ui.Set(Row.Button, "Visible", true)
+							Ui.Set(Row.Button, "LayoutOrder", Index)
+							Ui.Set(Row.Button, "Position", UDim2.fromOffset(0, Data.Y))
+							Ui.Set(Row.Button, "Size", UDim2.new(1, -4, 0, Data.Height))
+							Ui.Set(Row.NameLabel, "AutomaticSize", Enum.AutomaticSize.None)
+							Ui.Set(Row.NameLabel, "TextWrapped", true)
+							Ui.Set(Row.NameLabel, "TextTruncate", Enum.TextTruncate.None)
+							Ui.Set(Row.NameLabel, "TextYAlignment", Enum.TextYAlignment.Center)
+							Ui.Set(Row.NameLabel, "Size", UDim2.new(0, DropdownState.OptionWidth, 0, Data.TextHeight or 13))
+						end
+						DropdownState.Lookup = nil
+
+						for _, Row in ipairs(Rows) do
+							if not Row.Used then
+								if Row.Tweens then
+									for _, Previous in ipairs(Row.Tweens) do
+										Previous:Cancel()
+									end
+									Row.Tweens = nil
+								end
+								Row.Data = nil
+								Ui.Set(Row.Button, "Visible", false)
+							end
+						end
+						DropdownState.Rendering = false
+
+						if Changed and not DropdownState.Pending then
+							DropdownState.Pending = true
+							task.defer(function()
+								DropdownState.Pending = false
+								if not Layout.Destroyed and DropdownState.Refresh then
+									DropdownState.Refresh()
+								end
+							end)
+						end
+					end
+
+					local function CalculateDropdownSize(Force)
 						local Size = Ui.LocalSize(dropdown)
 						local Width = Size and Size.X > 0 and math.max(1, Size.X - 30) or 200
 						local HeaderTextHeight = math.ceil(Layout:Measure(dropdownName, math.max(1, Width - 24)).Y)
@@ -3770,62 +4117,80 @@ function MacLib:Window(Settings)
 						Ui.Set(dropdownImage, "Position", UDim2.new(1, 0, 0, math.floor((HeaderHeight - 14) / 2)))
 						Ui.Set(dropdownFrameUIPadding, "PaddingTop", UDim.new(0, HeaderHeight))
 
-						local ListHeight = 0
-						local Count = 0
-						local OptionWidth = math.max(1, Width - 15 - 30)
-						for _, Data in pairs(OptionObjs) do
-							if Data.Button.Visible then
-								local TextHeight = math.ceil(Layout:Measure(Data.NameLabel, OptionWidth).Y)
-								local OptionHeight = math.max(Layout.Touch and 40 or 30, TextHeight + 10)
-								Ui.Set(Data.Button, "Size", UDim2.new(1, -4, 0, OptionHeight))
-								Ui.Set(Data.NameLabel, "AutomaticSize", Enum.AutomaticSize.None)
-								Ui.Set(Data.NameLabel, "TextWrapped", true)
-								Ui.Set(Data.NameLabel, "TextTruncate", Enum.TextTruncate.None)
-								Ui.Set(Data.NameLabel, "TextYAlignment", Enum.TextYAlignment.Center)
-								Ui.Set(Data.NameLabel, "Size", UDim2.new(0, OptionWidth, 0, TextHeight))
-								ListHeight += OptionHeight
-								Count += 1
-							end
-						end
-						if Count > 1 then
-							ListHeight += OptionsLayout.Padding.Offset * (Count - 1)
+						if not DropdownState.Initialized or (not Force and not DropdownState.Open) then
+							return DropdownState.Height
 						end
 
+						DropdownState.Filter()
+						local Filtered = DropdownState.Filtered
+						local Count = #Filtered
+						local OptionWidth = math.max(1, Width - 15 - 30)
+						DropdownState.OptionWidth = OptionWidth
+						DropdownState.Large = Count > 40
+
+						local Label = DropdownState.Rows[1] and DropdownState.Rows[1].NameLabel
+						if not Label and Count > 0 then
+							Label = DropdownState.CreateRow().NameLabel
+						end
+
+						for _, Data in ipairs(Filtered) do
+							if Data.Width ~= OptionWidth then
+								Data.Width = OptionWidth
+								Data.TextHeight = nil
+							end
+							if DropdownState.Large then
+								if Data.TextHeight == nil then
+									Data.TextHeight = Ui.EstimateHeight(Label, OptionWidth, Data.Text)
+								end
+							else
+								Data.TextHeight = math.ceil(Layout:Measure(Label, OptionWidth, Data.Text).Y)
+							end
+						end
+						DropdownState.Positions()
+
+						local ListHeight = DropdownState.ListHeight
 						local SearchHeight = search.Visible and (Layout.Touch and 36 or 30) or 0
 						Ui.Set(search, "Size", UDim2.new(1, 0, 0, SearchHeight > 0 and SearchHeight or 30))
 						local MaximumList = math.max(60, math.min(240, Layout.Size.Y - (Layout.TopbarHeight or 63) - HeaderHeight - SearchHeight - 70))
 						local VisibleListHeight = math.min(ListHeight, MaximumList)
+						DropdownState.ViewHeight = VisibleListHeight
 						Ui.Set(OptionsList, "Size", UDim2.new(1, 0, 0, VisibleListHeight))
 						Ui.Set(OptionsList, "Visible", Count > 0)
+						Ui.Set(OptionsList, "CanvasSize", UDim2.fromOffset(0, ListHeight))
+
+						local Scale = Ui.GetScale(OptionsList)
+						if not Ui.IsNumber(Scale) or Scale <= 0.0001 then
+							Scale = 1
+						end
+						local Canvas = OptionsList.CanvasPosition or Vector2.zero
+						local MaximumOffset = math.max(0, ListHeight - VisibleListHeight) * Scale
+						if Canvas.Y > MaximumOffset then
+							OptionsList.CanvasPosition = Vector2.new(Canvas.X, MaximumOffset)
+						end
 
 						local Total = HeaderHeight + 10 + VisibleListHeight
 						if SearchHeight > 0 then
 							Total += SearchHeight + (Count > 0 and 5 or 0)
 						end
 						DropdownState.Height = math.ceil(Total)
+						DropdownState.Render()
 						return DropdownState.Height
 					end
 
 					local function RefreshDropdown()
+						if DropdownState.Batch then
+							return
+						end
 						local Height = CalculateDropdownSize()
 						if DropdownState.Animating then
 							return
 						end
 						Ui.Set(dropdown, "Size", UDim2.new(1, 0, 0, DropdownState.Open and Height or DropdownState.HeaderHeight))
 					end
+					DropdownState.Refresh = RefreshDropdown
 
 					local function findOption()
-						local searchTerm = searchBox.Text:lower()
-
-						for _, v in pairs(OptionObjs) do
-							local optionText = v.NameLabel.Text:lower()
-							local isVisible = string.find(optionText, searchTerm, 1, true) ~= nil
-
-							if v.Button.Visible ~= isVisible then
-								v.Button.Visible = isVisible
-							end
-						end
-
+						DropdownState.FilterDirty = true
 						OptionsList.CanvasPosition = Vector2.zero
 						RefreshDropdown()
 					end
@@ -3839,23 +4204,21 @@ function MacLib:Window(Settings)
 
 					searchBox.Parent = search
 
-					local tweensettings = {
-						duration = 0.2,
-						easingStyle = Enum.EasingStyle.Quint,
-						transparencyIn = 0.2,
-						transparencyOut = 0.5,
-						checkSizeIncrease = 12,
-						checkSizeDecrease = -13,
-						waitTime = 1
-					}
+					function DropdownState.UpdateTitle()
+						if DropdownState.Batch then
+							return
+						end
+						if #Selected > 0 then
+							Ui.Set(dropdownName, "Text", DropdownFunctions.Settings.Name .. " • " .. table.concat(Selected, ", "))
+						else
+							Ui.Set(dropdownName, "Text", DropdownFunctions.Settings.Name .. "...")
+						end
+					end
 
 					local function Toggle(optionName, State)
 						local option = OptionObjs[optionName]
 
 						if not option then return end
-
-						local checkmark = option.Checkmark
-						local optionNameLabel = option.NameLabel
 
 						if State then
 							if DropdownFunctions.Settings.Multi then
@@ -3864,27 +4227,9 @@ function MacLib:Window(Settings)
 									DropdownFunctions.Value = Selected
 								end
 							else
-								for name, opt in pairs(OptionObjs) do
-									if name ~= optionName then
-										Tween(opt.Checkmark, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle), {
-											Size = UDim2.new(opt.Checkmark.Size.X.Scale, tweensettings.checkSizeDecrease, opt.Checkmark.Size.Y.Scale, opt.Checkmark.Size.Y.Offset)
-										}):Play()
-										Tween(opt.NameLabel, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle), {
-											TextTransparency = tweensettings.transparencyOut
-										}):Play()
-										opt.Checkmark.TextTransparency = 1
-									end
-								end
 								Selected = {optionName}
 								DropdownFunctions.Value = Selected[1]
 							end
-							Tween(checkmark, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle), {
-								Size = UDim2.new(checkmark.Size.X.Scale, tweensettings.checkSizeIncrease, checkmark.Size.Y.Scale, checkmark.Size.Y.Offset)
-							}):Play()
-							Tween(optionNameLabel, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle), {
-								TextTransparency = tweensettings.transparencyIn
-							}):Play()
-							checkmark.TextTransparency = 0
 						else
 							if DropdownFunctions.Settings.Multi then
 								local idx = table.find(Selected, optionName)
@@ -3894,25 +4239,17 @@ function MacLib:Window(Settings)
 							else
 								Selected = {}
 							end
-							Tween(checkmark, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle), {
-								Size = UDim2.new(checkmark.Size.X.Scale, tweensettings.checkSizeDecrease, checkmark.Size.Y.Scale, checkmark.Size.Y.Offset)
-							}):Play()
-							Tween(optionNameLabel, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle), {
-								TextTransparency = tweensettings.transparencyOut
-							}):Play()
-							checkmark.TextTransparency = 1
 						end
+
+						DropdownState.UpdateSelectionVisuals(true)
 
 						if Settings.Required and #Selected == 0 and not State then
 							return
 						end
 
-						if #Selected > 0 then
-							dropdownName.Text = DropdownFunctions.Settings.Name .. " • " .. table.concat(Selected, ", ")
-						else
-							dropdownName.Text = DropdownFunctions.Settings.Name .. "..."
-						end
+						DropdownState.UpdateTitle()
 					end
+					DropdownState.Toggle = Toggle
 
 					local dropped = false
 					local db = false
@@ -3921,7 +4258,10 @@ function MacLib:Window(Settings)
 						if db then return end
 						db = true
 						local isDropdownOpen = not dropped
-						CalculateDropdownSize()
+						if isDropdownOpen then
+							DropdownState.Initialized = true
+							CalculateDropdownSize(true)
+						end
 						local targetSize = UDim2.new(1, 0, 0, isDropdownOpen and DropdownState.Height or DropdownState.HeaderHeight)
 
 						local dropTween = Tween(dropdown, TweenInfo.new(0.2, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {
@@ -3956,10 +4296,19 @@ function MacLib:Window(Settings)
 						RefreshDropdown()
 					end)
 					Layout:Watch(dropdown, dropdownName, { "Text", "TextSize" })
-
 					interact.MouseButton1Click:Connect(ToggleDropdown)
+					Layout:Connect(OptionsList:GetPropertyChangedSignal("CanvasPosition"), function()
+						if DropdownState.Open then
+							DropdownState.Render()
+						end
+					end, dropdown)
+					Layout:Connect(OptionsList:GetPropertyChangedSignal("AbsoluteSize"), function()
+						if DropdownState.Open then
+							DropdownState.Render()
+						end
+					end, dropdown)
 
-					local function addOption(i, v)
+					function DropdownState.CreateRow()
 						local option = Instance.new("TextButton")
 						option.Name = "Option"
 						option.FontFace = Font.new("rbxasset://fonts/families/SourceSansPro.json")
@@ -3980,7 +4329,7 @@ function MacLib:Window(Settings)
 						local optionName = Instance.new("TextLabel")
 						optionName.Name = "OptionName"
 						optionName.FontFace = Font.new(assets.interFont)
-						optionName.Text = v
+						optionName.Text = ""
 						optionName.RichText = true
 						optionName.TextColor3 = Color3.fromRGB(255, 255, 255)
 						optionName.TextSize = 13
@@ -4025,54 +4374,19 @@ function MacLib:Window(Settings)
 						checkmark.Size = UDim2.fromOffset(-10, 0)
 						checkmark.Parent = option
 
-						option.LayoutOrder = type(i) == "number" and i or 0
 						option.Parent = OptionsList
-
-						dropdownFrame.Parent = dropdown
-						OptionObjs[v] = {
-							Index = i,
+						local Row = {
 							Button = option,
 							NameLabel = optionName,
-							Checkmark = checkmark
+							Checkmark = checkmark,
 						}
-
-						local tweensettings = {
-							duration = 0.2,
-							easingStyle = Enum.EasingStyle.Quint,
-							transparencyIn = 0.2,
-							transparencyOut = 0.5,
-							checkSizeIncrease = 12,
-							checkSizeDecrease = -optionUIListLayout.Padding.Offset,
-							waitTime = 1
-						}
-						local tweens = {
-							checkIn = Tween(checkmark, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle), {
-								Size = UDim2.new(checkmark.Size.X.Scale, tweensettings.checkSizeIncrease, checkmark.Size.Y.Scale, checkmark.Size.Y.Offset)
-							}),
-							checkOut = Tween(checkmark, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle),{
-								Size = UDim2.new(checkmark.Size.X.Scale, tweensettings.checkSizeDecrease, checkmark.Size.Y.Scale, checkmark.Size.Y.Offset)
-							}),
-							nameIn = Tween(optionName, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle),{
-								TextTransparency = tweensettings.transparencyIn
-							}),
-							nameOut = Tween(optionName, TweenInfo.new(tweensettings.duration, tweensettings.easingStyle),{
-								TextTransparency = tweensettings.transparencyOut
-							})
-						}
-
-						local isSelected = false
-						if DropdownFunctions.Settings.Default then
-							if DropdownFunctions.Settings.Multi then
-								isSelected = table.find(DropdownFunctions.Settings.Default, v) and true or false
-							else
-								isSelected = (DropdownFunctions.Settings.Default == i) and true or false
-							end
-						end
-						Toggle(v, isSelected)
-
-						local option = OptionObjs[v].Button
-
+						table.insert(DropdownState.Rows, Row)
 						option.MouseButton1Click:Connect(function()
+							local Data = Row.Data
+							if not Data or not option.Visible or Layout.Destroyed or OptionObjs[Data.Value] ~= Data then
+								return
+							end
+							local v = Data.Value
 							local isSelected = table.find(Selected, v) and true or false
 							local newSelected = not isSelected
 
@@ -4080,7 +4394,7 @@ function MacLib:Window(Settings)
 								return
 							end
 
-							Toggle(v, newSelected)
+							DropdownState.Toggle(v, newSelected)
 
 							task.spawn(function()
 								if DropdownFunctions.Settings.Multi then
@@ -4091,7 +4405,6 @@ function MacLib:Window(Settings)
 									if DropdownFunctions.Settings.Callback then
 										DropdownFunctions.Settings.Callback(Return)
 									end
-
 								else
 									if newSelected and DropdownFunctions.Settings.Callback then
 										DropdownFunctions.Settings.Callback(Selected[1] or nil)
@@ -4099,14 +4412,89 @@ function MacLib:Window(Settings)
 								end
 							end)
 						end)
+						return Row
+					end
 
+					local function addOption(i, v)
+						local Data = OptionObjs[v]
+						if not Data then
+							DropdownState.Sequence += 1
+							local Text = tostring(v)
+							Data = {
+								Index = i,
+								Value = v,
+								Text = Text,
+								Lower = Text:lower(),
+								Sequence = DropdownState.Sequence,
+							}
+							OptionObjs[v] = Data
+						end
+						Data.Index = i
+						Data.Order = type(i) == "number" and i or 0
+						DropdownState.OrderDirty = true
+
+						local isSelected = false
+						if DropdownFunctions.Settings.Default then
+							if DropdownFunctions.Settings.Multi then
+								if DropdownState.Defaults then
+									isSelected = DropdownState.Defaults[v] == true
+								else
+									isSelected = table.find(DropdownFunctions.Settings.Default, v) and true or false
+								end
+							else
+								isSelected = (DropdownFunctions.Settings.Default == i) and true or false
+							end
+						end
+						if isSelected then
+							if DropdownFunctions.Settings.Multi then
+								if not DropdownState.BatchSelected or not DropdownState.BatchSelected[v] then
+									if DropdownState.BatchSelected or not table.find(Selected, v) then
+										table.insert(Selected, v)
+									end
+									if DropdownState.BatchSelected then
+										DropdownState.BatchSelected[v] = true
+									end
+								end
+								DropdownFunctions.Value = Selected
+							else
+								Selected = {v}
+								DropdownFunctions.Value = v
+							end
+						end
+					end
+
+					function DropdownState.AddMany(Options)
+						local PreviousBatch = DropdownState.Batch
+						DropdownState.Batch = true
+						if DropdownFunctions.Settings.Multi and type(DropdownFunctions.Settings.Default) == "table" then
+							local Defaults = {}
+							for _, Value in ipairs(DropdownFunctions.Settings.Default) do
+								Defaults[Value] = true
+							end
+							DropdownState.Defaults = Defaults
+						end
+						local BatchSelected = {}
+						for _, Value in ipairs(Selected) do
+							BatchSelected[Value] = true
+						end
+						DropdownState.BatchSelected = BatchSelected
+						local Added = false
+						for i, v in pairs(Options) do
+							addOption(i, v)
+							Added = true
+						end
+						DropdownState.Defaults = nil
+						DropdownState.BatchSelected = nil
+						DropdownState.Batch = PreviousBatch
+						if Added then
+							DropdownState.UpdateTitle()
+						end
+						DropdownState.UpdateSelectionVisuals(false)
 						RefreshDropdown()
 					end
 
 					if DropdownFunctions.Settings.Options then
-						for i, v in pairs(DropdownFunctions.Settings.Options) do
-							addOption(i, v)
-						end
+						DropdownState.AddMany(DropdownFunctions.Settings.Options)
 					end
 
 					function DropdownFunctions:UpdateName(New)
@@ -4118,35 +4506,46 @@ function MacLib:Window(Settings)
 					function DropdownFunctions:UpdateSelection(newSelection)
 						if not newSelection then return end
 
-						for option, _ in pairs(OptionObjs) do
-							Toggle(option, false)
+						local Wanted = {}
+						local SelectedLookup = {}
+						if type(newSelection) == "table" then
+							for _, Value in ipairs(newSelection) do
+								Wanted[Value] = true
+							end
 						end
-
+						local HadOptions = next(OptionObjs) ~= nil
+						Selected = {}
 						local selectedOptions = {}
-						if type(newSelection) == "number" then
-							for option, data in pairs(OptionObjs) do
-								local isSelected = data.Index == newSelection
-								Toggle(option, isSelected)
-								if isSelected then
-									table.insert(selectedOptions, option)
+						DropdownState.Filter()
+						for _, Data in ipairs(DropdownState.Ordered) do
+							local option = Data.Value
+							local isSelected = false
+							if type(newSelection) == "number" then
+								isSelected = Data.Index == newSelection
+							elseif type(newSelection) == "string" then
+								isSelected = option == newSelection
+							elseif type(newSelection) == "table" then
+								isSelected = Wanted[option] == true
+							end
+							if isSelected then
+								table.insert(selectedOptions, option)
+								if DropdownFunctions.Settings.Multi then
+									table.insert(Selected, option)
+								else
+									Selected = {option}
 								end
 							end
-						elseif type(newSelection) == "string" then
-							for option, data in pairs(OptionObjs) do
-								local isSelected = option == newSelection
-								Toggle(option, isSelected)
-								if isSelected then
-									table.insert(selectedOptions, option)
-								end
+						end
+						if #Selected > 0 then
+							if DropdownFunctions.Settings.Multi then
+								DropdownFunctions.Value = Selected
+							else
+								DropdownFunctions.Value = Selected[1]
 							end
-						elseif type(newSelection) == "table" then
-							for option, _ in pairs(OptionObjs) do
-								local isSelected = table.find(newSelection, option) ~= nil
-								Toggle(option, isSelected)
-								if isSelected then
-									table.insert(selectedOptions, option)
-								end
-							end
+						end
+						DropdownState.UpdateSelectionVisuals(true)
+						if HadOptions and not (Settings.Required and #Selected == 0) then
+							DropdownState.UpdateTitle()
 						end
 
 						if DropdownFunctions.Settings.Callback then
@@ -4164,25 +4563,29 @@ function MacLib:Window(Settings)
 					function DropdownFunctions:InsertOptions(newOptions)
 						if not newOptions then return end
 						DropdownFunctions.Settings.Options = newOptions
-						for i, v in pairs(newOptions) do
-							addOption(i, v)
-						end
+						DropdownState.AddMany(newOptions)
 					end
 					function DropdownFunctions:ClearOptions()
-						for _, optionData in pairs(OptionObjs) do
-							optionData.Button:Destroy()
+						for _, Row in ipairs(DropdownState.Rows) do
+							Row.Data = nil
+							Row.Button.Visible = false
 						end
 						OptionObjs = {}
 						Selected = {}
+						DropdownState.OrderDirty = true
+						DropdownState.FilterDirty = true
 
 						RefreshDropdown()
 					end
 					function DropdownFunctions:GetOptions()
 						local optionsStatus = {}
+						local Lookup = {}
+						for _, Value in ipairs(Selected) do
+							Lookup[Value] = true
+						end
 
 						for option, data in pairs(OptionObjs) do
-							local isSelected = table.find(Selected, option) and true or false
-							optionsStatus[option] = isSelected
+							optionsStatus[option] = Lookup[option] == true
 						end
 
 						return optionsStatus
@@ -4190,24 +4593,30 @@ function MacLib:Window(Settings)
 
 					function DropdownFunctions:RemoveOptions(remove)
 						if not remove then return end
+						local Removed = {}
 						for _, optionName in ipairs(remove) do
-							local optionData = OptionObjs[optionName]
-
-							if optionData then
-								for i = #Selected, 1, -1 do
-									if Selected[i] == optionName then
-										table.remove(Selected, i)
-									end
-								end
-
-								optionData.Button:Destroy()
-
+							if OptionObjs[optionName] then
 								OptionObjs[optionName] = nil
+								Removed[optionName] = true
 							end
 						end
+						for i = #Selected, 1, -1 do
+							if Removed[Selected[i]] then
+								table.remove(Selected, i)
+							end
+						end
+						for _, Row in ipairs(DropdownState.Rows) do
+							if Row.Data and OptionObjs[Row.Data.Value] ~= Row.Data then
+								Row.Data = nil
+								Row.Button.Visible = false
+							end
+						end
+						DropdownState.OrderDirty = true
+						DropdownState.FilterDirty = true
 
 						RefreshDropdown()
 					end
+
 					function DropdownFunctions:IsOption(optionName)
 						if not optionName then return end
 						return OptionObjs[optionName] ~= nil
@@ -5473,7 +5882,15 @@ function MacLib:Window(Settings)
 						return ColorPickerCanvas
 					end
 
+					local Transitioning = false
 					local function transition(isIn)
+						if Transitioning or Layout.Destroyed then
+							return false
+						end
+						if isIn == colorPicker.Visible then
+							return false
+						end
+						Transitioning = true
 						local canvas = makeCanvas()
 						local tweenTransparency = isIn and 0 or 1
 						local tweenScale = isIn and 1 or 0.95
@@ -5497,14 +5914,16 @@ function MacLib:Window(Settings)
 
 						colorPicker.Parent = base
 						canvas:Destroy()
+						Transitioning = false
+						return true
 					end
 
 					local function colorpickerIn()
-						transition(true)
+						return transition(true)
 					end
 
 					local function colorpickerOut()
-						transition(false)
+						return transition(false)
 					end
 
 					interact.MouseButton1Click:Connect(colorpickerIn)
@@ -5529,7 +5948,9 @@ function MacLib:Window(Settings)
 
 					cancel.MouseButton1Click:Connect(colorpickerOut)
 					confirm.MouseButton1Click:Connect(function()
-						colorpickerOut()
+						if not colorpickerOut() then
+							return
+						end
 						local c = fromHSV(hue, saturation, value)
 						ColorpickerFunctions.Color = Color3.fromRGB(c.r * 255, c.g * 255, c.b * 255)
 						ColorpickerFunctions.Alpha = isAlpha and clampInput(modifierInputs.Alpha.Text, 0, 1)
@@ -6853,11 +7274,11 @@ function MacLib:Window(Settings)
 				return {
 					type = "Toggle",
 					flag = Flag,
-					state = data.State or false
+					state = data.State == true
 				}
 			end,
 			Load = function(Flag, data)
-				if MacLib.Options[Flag] and data.state then
+				if MacLib.Options[Flag] and type(data.state) == "boolean" then
 					MacLib.Options[Flag]:UpdateState(data.state)
 				end
 			end
@@ -6892,15 +7313,40 @@ function MacLib:Window(Settings)
 		},
 		["Keybind"] = {
 			Save = function(Flag, data)
-				return {
+				local Bind = data.GetBind and data:GetBind() or data.Bind
+				local Saved = {
 					type = "Keybind",
 					flag = Flag,
-					bind = (typeof(data.Bind) == "EnumItem" and data.Bind.Name) or nil
 				}
+				if typeof(Bind) == "EnumItem" then
+					Saved.bind = Bind.Name
+					Saved.bindType = Bind.EnumType == Enum.UserInputType and "UserInputType" or "KeyCode"
+				else
+					Saved.unbound = true
+				end
+				return Saved
 			end,
 			Load = function(Flag, data)
-				if MacLib.Options[Flag] and data.bind then
-					MacLib.Options[Flag]:Bind(Enum.KeyCode[data.bind])
+				local Option = MacLib.Options[Flag]
+				if not Option then
+					return
+				end
+				if data.unbound == true then
+					Option:Unbind()
+					return
+				end
+				if type(data.bind) == "string" then
+					local Mouse = data.bindType == "UserInputType"
+						or (data.bindType == nil and (data.bind == "MouseButton1" or data.bind == "MouseButton2" or data.bind == "MouseButton3"))
+					local Ok, Bind = pcall(function()
+						if Mouse then
+							return Enum.UserInputType[data.bind]
+						end
+						return Enum.KeyCode[data.bind]
+					end)
+					if Ok and typeof(Bind) == "EnumItem" then
+						Option:Bind(Bind)
+					end
 				end
 			end
 		},
