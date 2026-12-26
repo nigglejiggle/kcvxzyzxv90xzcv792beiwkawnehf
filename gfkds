@@ -3629,6 +3629,7 @@ function MacLib:Window(Settings)
 						end)
 					end)
 					InputBox.Text = InputFunctions.Settings.Default or ""
+					InputFunctions.Text = InputBox.Text
 					InputBox.PlaceholderText = InputFunctions.Settings.Placeholder or ""
 
 					InputBox:GetPropertyChangedSignal("Text"):Connect(function()
@@ -3750,8 +3751,9 @@ function MacLib:Window(Settings)
 
 					local isBinding = false
 					local binded = KeybindFunctions.Settings.Default
-					local BindingConnection
+					local PendingInput
 					local BindingToken = {}
+					local OpenOnActivation = true
 
 					local function UpdateBindingText()
 						binderBox.Text = (not isBinding and binded) and binded.Name or "..."
@@ -3759,11 +3761,8 @@ function MacLib:Window(Settings)
 					UpdateBindingText()
 
 					local function StopBinding()
-						if BindingConnection then
-							Layout:Disconnect(BindingConnection)
-							BindingConnection = nil
-						end
 						isBinding = false
+						PendingInput = nil
 						BindingToken = {}
 						UpdateBindingText()
 						local C = Layout.Controller
@@ -3785,40 +3784,11 @@ function MacLib:Window(Settings)
 							C.CancelBinding()
 						end
 						isBinding = true
+						PendingInput = nil
 						UpdateBindingText()
 						C.Binding = KeybindFunctions
 						C.CancelBinding = StopBinding
 						local Token = BindingToken
-
-						BindingConnection = Layout:Connect(UserInputService.InputBegan, function(Input)
-							local IsKeyboard = Input.UserInputType == Enum.UserInputType.Keyboard
-							local IsMouse = Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.MouseButton2
-							local IsController = Ui.IsControllerButton(Input) and KeybindFunctions.Settings.AllowController ~= false
-
-							if not IsKeyboard and not IsMouse and not IsController then
-								if Input.UserInputType == Enum.UserInputType.Touch and not Ui.Contains(binderBox, Input) then
-									StopBinding()
-								end
-								return
-							end
-
-							Layout.LastBindingInput = Input
-							if IsController then
-								C.Consumed = Input
-							end
-							local Blacklist = KeybindFunctions.Settings.Blacklist
-							if type(Blacklist) == "table" and (table.find(Blacklist, Input.KeyCode) or table.find(Blacklist, Input.UserInputType)) then
-								StopBinding()
-								return
-							end
-
-							binded = IsMouse and Input.UserInputType or Input.KeyCode
-							StopBinding()
-							if KeybindFunctions.Settings.onBinded then
-								KeybindFunctions.Settings.onBinded(binded)
-							end
-						end)
-
 						if C.UpdateCapture then
 							C.UpdateCapture()
 						end
@@ -3830,8 +3800,16 @@ function MacLib:Window(Settings)
 						end)
 					end
 
+					binderBox.InputBegan:Connect(function(Input)
+						if Ui.IsPress(Input) or Ui.IsControllerButton(Input) then
+							OpenOnActivation = not (Layout.Controller.Binding and Input.UserInputType == Enum.UserInputType.MouseButton1)
+						end
+					end)
+
 					binderBox.Activated:Connect(function()
-						StartBinding()
+						if OpenOnActivation and not Layout.Controller.Binding then
+							StartBinding()
+						end
 					end)
 
 					Layout:AddController(keybind, function()
@@ -3859,7 +3837,24 @@ function MacLib:Window(Settings)
 
 					Layout:Connect(UserInputService.InputBegan, function(inp)
 						local C = Layout.Controller
-						if C.Binding or Layout.LastBindingInput == inp then
+						if isBinding then
+							if PendingInput then
+								return
+							end
+							local IsKeyboard = inp.UserInputType == Enum.UserInputType.Keyboard
+							local IsMouse = inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.MouseButton2
+							local IsController = Ui.IsControllerButton(inp) and KeybindFunctions.Settings.AllowController ~= false
+							if IsKeyboard or IsMouse or IsController then
+								PendingInput = inp
+								if IsKeyboard or IsController then
+									C.Consumed = inp
+								end
+							elseif inp.UserInputType == Enum.UserInputType.Touch and not Ui.Contains(binderBox, inp) then
+								StopBinding()
+							end
+							return
+						end
+						if C.Binding then
 							return
 						end
 						local Typing = UserInputService:GetFocusedTextBox() ~= nil
@@ -3875,11 +3870,30 @@ function MacLib:Window(Settings)
 					end, keybind)
 
 					Layout:Connect(UserInputService.InputEnded, function(inp)
-						if not isBinding and binded ~= nil then
-							if inp.KeyCode == binded or inp.UserInputType == binded then
-								if Settings.onBindHeld then
-									Settings.onBindHeld(false, binded)
-								end
+						if isBinding then
+							local Pending = PendingInput
+							if not Pending or Pending.UserInputType ~= inp.UserInputType then
+								return
+							end
+							local IsMouse = inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.MouseButton2
+							if not IsMouse and Pending.KeyCode ~= inp.KeyCode then
+								return
+							end
+							local Blacklist = KeybindFunctions.Settings.Blacklist
+							if type(Blacklist) == "table" and (table.find(Blacklist, Pending.KeyCode) or table.find(Blacklist, Pending.UserInputType)) then
+								StopBinding()
+								return
+							end
+							binded = IsMouse and Pending.UserInputType or Pending.KeyCode
+							StopBinding()
+							if KeybindFunctions.Settings.onBinded then
+								KeybindFunctions.Settings.onBinded(binded)
+							end
+							return
+						end
+						if binded ~= nil and (inp.KeyCode == binded or inp.UserInputType == binded) then
+							if Settings.onBindHeld then
+								Settings.onBindHeld(false, binded)
 							end
 						end
 					end, keybind)
@@ -4448,6 +4462,14 @@ function MacLib:Window(Settings)
 						end
 					end
 
+					function DropdownState.SyncSelection()
+						if DropdownFunctions.Settings.Multi then
+							DropdownFunctions.Value = Selected
+						else
+							DropdownFunctions.Value = Selected[1]
+						end
+					end
+
 					local function Toggle(optionName, State)
 						local option = OptionObjs[optionName]
 
@@ -4457,11 +4479,9 @@ function MacLib:Window(Settings)
 							if DropdownFunctions.Settings.Multi then
 								if not table.find(Selected, optionName) then
 									table.insert(Selected, optionName)
-									DropdownFunctions.Value = Selected
 								end
 							else
 								Selected = {optionName}
-								DropdownFunctions.Value = Selected[1]
 							end
 						else
 							if DropdownFunctions.Settings.Multi then
@@ -4474,6 +4494,7 @@ function MacLib:Window(Settings)
 							end
 						end
 
+						DropdownState.SyncSelection()
 						DropdownState.UpdateSelectionVisuals(true)
 
 						if Settings.Required and #Selected == 0 and not State then
@@ -4648,8 +4669,8 @@ function MacLib:Window(Settings)
 									DropdownFunctions.Settings.Callback(Return)
 								end
 							else
-								if newSelected and DropdownFunctions.Settings.Callback then
-									DropdownFunctions.Settings.Callback(Selected[1] or nil)
+								if DropdownFunctions.Settings.Callback then
+									DropdownFunctions.Settings.Callback(newSelected and v or nil)
 								end
 							end
 						end)
@@ -4672,59 +4693,50 @@ function MacLib:Window(Settings)
 						Data.Index = i
 						Data.Order = type(i) == "number" and i or 0
 						DropdownState.OrderDirty = true
+					end
 
-						local isSelected = false
-						if DropdownFunctions.Settings.Default then
-							if DropdownFunctions.Settings.Multi then
-								if DropdownState.Defaults then
-									isSelected = DropdownState.Defaults[v] == true
-								else
-									isSelected = table.find(DropdownFunctions.Settings.Default, v) and true or false
+					function DropdownState.ApplyDefault()
+						local Default = DropdownFunctions.Settings.Default
+						if not Default then
+							return
+						end
+						if DropdownFunctions.Settings.Multi then
+							if type(Default) == "table" then
+								local Seen = {}
+								for _, Value in ipairs(Default) do
+									if OptionObjs[Value] and not Seen[Value] then
+										Seen[Value] = true
+										table.insert(Selected, Value)
+									end
 								end
-							else
-								isSelected = (DropdownFunctions.Settings.Default == i) and true or false
+							end
+						else
+							for _, Data in pairs(OptionObjs) do
+								if Data.Index == Default then
+									Selected = { Data.Value }
+									break
+								end
 							end
 						end
-						if isSelected then
-							if DropdownFunctions.Settings.Multi then
-								if not DropdownState.BatchSelected or not DropdownState.BatchSelected[v] then
-									if DropdownState.BatchSelected or not table.find(Selected, v) then
-										table.insert(Selected, v)
-									end
-									if DropdownState.BatchSelected then
-										DropdownState.BatchSelected[v] = true
-									end
-								end
-								DropdownFunctions.Value = Selected
-							else
-								Selected = {v}
-								DropdownFunctions.Value = v
-							end
+						if #Selected > 0 then
+							DropdownState.SyncSelection()
 						end
 					end
+
+					DropdownState.PendingDefault = true
 
 					function DropdownState.AddMany(Options)
 						local PreviousBatch = DropdownState.Batch
 						DropdownState.Batch = true
-						if DropdownFunctions.Settings.Multi and type(DropdownFunctions.Settings.Default) == "table" then
-							local Defaults = {}
-							for _, Value in ipairs(DropdownFunctions.Settings.Default) do
-								Defaults[Value] = true
-							end
-							DropdownState.Defaults = Defaults
-						end
-						local BatchSelected = {}
-						for _, Value in ipairs(Selected) do
-							BatchSelected[Value] = true
-						end
-						DropdownState.BatchSelected = BatchSelected
 						local Added = false
 						for i, v in pairs(Options) do
 							addOption(i, v)
 							Added = true
 						end
-						DropdownState.Defaults = nil
-						DropdownState.BatchSelected = nil
+						if DropdownState.PendingDefault and Added then
+							DropdownState.PendingDefault = false
+							DropdownState.ApplyDefault()
+						end
 						DropdownState.Batch = PreviousBatch
 						if Added then
 							DropdownState.UpdateTitle()
@@ -4744,16 +4756,18 @@ function MacLib:Window(Settings)
 						dropdown.Visible = State
 					end
 					function DropdownFunctions:UpdateSelection(newSelection)
+						if newSelection == false then
+							newSelection = {}
+						end
 						if not newSelection then return end
+						DropdownState.PendingDefault = false
 
 						local Wanted = {}
-						local SelectedLookup = {}
 						if type(newSelection) == "table" then
 							for _, Value in ipairs(newSelection) do
 								Wanted[Value] = true
 							end
 						end
-						local HadOptions = next(OptionObjs) ~= nil
 						Selected = {}
 						local selectedOptions = {}
 						DropdownState.Filter()
@@ -4776,17 +4790,9 @@ function MacLib:Window(Settings)
 								end
 							end
 						end
-						if #Selected > 0 then
-							if DropdownFunctions.Settings.Multi then
-								DropdownFunctions.Value = Selected
-							else
-								DropdownFunctions.Value = Selected[1]
-							end
-						end
+						DropdownState.SyncSelection()
 						DropdownState.UpdateSelectionVisuals(true)
-						if HadOptions and not (Settings.Required and #Selected == 0) then
-							DropdownState.UpdateTitle()
-						end
+						DropdownState.UpdateTitle()
 
 						if DropdownFunctions.Settings.Callback then
 							if DropdownFunctions.Settings.Multi then
@@ -4812,8 +4818,12 @@ function MacLib:Window(Settings)
 						end
 						OptionObjs = {}
 						Selected = {}
+						DropdownState.PendingDefault = false
 						DropdownState.OrderDirty = true
 						DropdownState.FilterDirty = true
+						DropdownState.SyncSelection()
+						DropdownState.UpdateSelectionVisuals(false)
+						DropdownState.UpdateTitle()
 
 						RefreshDropdown()
 					end
@@ -4853,6 +4863,9 @@ function MacLib:Window(Settings)
 						end
 						DropdownState.OrderDirty = true
 						DropdownState.FilterDirty = true
+						DropdownState.SyncSelection()
+						DropdownState.UpdateSelectionVisuals(false)
+						DropdownState.UpdateTitle()
 
 						RefreshDropdown()
 					end
@@ -6809,8 +6822,9 @@ function MacLib:Window(Settings)
 						if not success then
 							WindowFunctions:Notify({
 								Title = "Interface",
-								Description = "Unable to save config, return error: " .. returned
+								Description = "Unable to save config, return error: " .. tostring(returned)
 							})
+							return
 						end
 
 						WindowFunctions:Notify({
@@ -8336,7 +8350,7 @@ function MacLib:Window(Settings)
 				return {
 					type = "Input",
 					flag = Flag,
-					text = data.Text
+					text = data:GetInput()
 				}
 			end,
 			Load = function(Flag, data)
@@ -8386,15 +8400,24 @@ function MacLib:Window(Settings)
 		},
 		["Dropdown"] = {
 			Save = function(Flag, data)
+				local Value = data.Value
+				if Value == nil then
+					Value = false
+				end
 				return {
 					type = "Dropdown",
 					flag = Flag,
-					value = data.Value
+					value = Value
 				}
 			end,
 			Load = function(Flag, data)
-				if MacLib.Options[Flag] and data.value then
-					MacLib.Options[Flag]:UpdateSelection(data.value)
+				local Option = MacLib.Options[Flag]
+				if Option then
+					if data.value == nil or data.value == false then
+						Option:UpdateSelection(false)
+					else
+						Option:UpdateSelection(data.value)
+					end
 				end
 			end
 		},
@@ -8455,8 +8478,9 @@ function MacLib:Window(Settings)
 			if not suc then
 				WindowFunctions:Notify({
 					Title = "Interface",
-					Description = "Error loading autoload config: " .. err
+					Description = "Error loading autoload config: " .. tostring(err)
 				})
+				return
 			end
 
 			WindowFunctions:Notify({
