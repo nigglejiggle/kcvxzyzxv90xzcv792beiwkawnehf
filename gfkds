@@ -25,14 +25,6 @@ local Players = MacLib.GetService("Players")
 local isStudio = RunService:IsStudio()
 local LocalPlayer = Players.LocalPlayer
 
-local windowState
-local acrylicBlur
-local hasGlobalSetting
-
-local tabs = {}
-local currentTabInstance = nil
-local tabIndex = 0
-
 local assets = {
 	interFont = "rbxassetid://12187365364",
 	userInfoBlurred = "rbxassetid://18824089198",
@@ -423,9 +415,158 @@ local function Tween(instance, tweeninfo, propertytable)
 	return TweenService:Create(instance, tweeninfo, propertytable)
 end
 
+function Ui.GetRegistry()
+	if Ui.InstanceRegistry then
+		return Ui.InstanceRegistry
+	end
+	local Candidates = {}
+	if type(getgenv) == "function" then
+		local Ok, Env = pcall(getgenv)
+		if Ok and type(Env) == "table" then
+			table.insert(Candidates, Env)
+		end
+	end
+	if type(shared) == "table" then
+		table.insert(Candidates, shared)
+	end
+	if type(_G) == "table" then
+		table.insert(Candidates, _G)
+	end
+	local Registry = {}
+	for _, Env in ipairs(Candidates) do
+		local Ok, Result = pcall(function()
+			if type(Env.MaclibInstances) == "table" then
+				return Env.MaclibInstances
+			end
+			Env.MaclibInstances = Registry
+			return Env.MaclibInstances
+		end)
+		if Ok and type(Result) == "table" then
+			Registry = Result
+			break
+		end
+	end
+	Ui.InstanceRegistry = Registry
+	return Registry
+end
+
+function Ui.ClaimWindow(Settings, Screen)
+	local Registry = Ui.GetRegistry()
+	local Id
+	if Settings.Id ~= nil then
+		Id = "Id:" .. tostring(Settings.Id)
+	else
+		Id = "Title:" .. tostring(Settings.Title or "")
+	end
+	local PreviousOwners = {}
+	for _, Entry in ipairs(Registry) do
+		if Entry.Owner ~= MacLib and Entry.Id == Id then
+			PreviousOwners[Entry.Owner] = true
+		end
+	end
+	local Previous = {}
+	for Index = #Registry, 1, -1 do
+		local Entry = Registry[Index]
+		if PreviousOwners[Entry.Owner] then
+			table.insert(Previous, 1, Entry)
+			table.remove(Registry, Index)
+		end
+	end
+	for _, Entry in ipairs(Previous) do
+		local Ok, Message = pcall(Entry.Unload)
+		if not Ok then
+			Ui.ReportError(Message)
+			pcall(function()
+				Entry.Screen:Destroy()
+			end)
+		end
+	end
+	local Entry = {
+		Owner = MacLib,
+		Id = Id,
+		Screen = Screen,
+		Registry = Registry,
+		Unload = function()
+			Screen:Destroy()
+		end,
+	}
+	table.insert(Registry, Entry)
+	return Entry
+end
+
+Ui.OriginalFont = assets.interFont
+Ui.FallbackFont = "rbxasset://fonts/families/GothamSSm.json"
+Ui.Windows = {}
+
+function Ui.ReplaceFont(Object)
+	if Object:IsA("TextLabel") or Object:IsA("TextButton") or Object:IsA("TextBox") then
+		local Current = Object.FontFace
+		if Current and Current.Family == Ui.OriginalFont then
+			Object.FontFace = Font.new(Ui.FallbackFont, Current.Weight, Current.Style)
+		end
+	end
+end
+
+function Ui.WatchFonts(Layout)
+	if Layout.Destroyed or Layout.WatchingFonts then
+		return
+	end
+	Layout.WatchingFonts = true
+	local function Watch(Root)
+		Layout:Connect(Root.DescendantAdded, Ui.ReplaceFont)
+		for _, Object in ipairs(Root:GetDescendants()) do
+			Ui.ReplaceFont(Object)
+		end
+	end
+	Watch(Layout.InstanceEntry.Screen)
+	for _, Tab in ipairs(Layout.Tabs) do
+		Watch(Tab)
+	end
+end
+
+function Ui.Preload()
+	if Ui.Preloading then
+		return
+	end
+	Ui.Preloading = true
+	task.spawn(function()
+		local AssetList = {}
+		for _, AssetId in pairs(assets) do
+			table.insert(AssetList, AssetId)
+		end
+		local function ApplyFallback()
+			if Ui.FontFailed then
+				return
+			end
+			Ui.FontFailed = true
+			assets.interFont = Ui.FallbackFont
+			for Layout in pairs(Ui.Windows) do
+				Ui.WatchFonts(Layout)
+				Layout:QueueAll()
+			end
+		end
+		local Ok = pcall(function()
+			ContentProvider:PreloadAsync(AssetList, function(ContentId, Status)
+				if tostring(ContentId) == Ui.OriginalFont and Status ~= Enum.AssetFetchStatus.Success then
+					ApplyFallback()
+				end
+			end)
+		end)
+		if not Ok then
+			ApplyFallback()
+		end
+	end)
+end
+
 function MacLib:Window(Settings)
 	Settings = Settings or {}
 	local WindowFunctions = {Settings = Settings}
+	local windowState
+	local acrylicBlur
+	local hasGlobalSetting
+	local tabs = {}
+	local currentTabInstance = nil
+	local tabIndex = 0
 	if not LocalPlayer then
 		local Started = os.clock()
 		repeat
@@ -447,6 +588,7 @@ function MacLib:Window(Settings)
 	end
 
 	local macLib = GetGui()
+	local InstanceEntry = Ui.ClaimWindow(Settings, macLib)
 
 	local notifications = Instance.new("Frame")
 	notifications.Name = "Notifications"
@@ -489,6 +631,7 @@ function MacLib:Window(Settings)
 	baseUIScale.Parent = base
 
 	local Layout = {
+		InstanceEntry = InstanceEntry,
 		Connections = {},
 		OwnedOptions = {},
 		Entries = {},
@@ -2875,6 +3018,9 @@ function MacLib:Window(Settings)
 			elementsScrolling.Parent = elements1
 			elementsScrolling.ScrollingDirection = Enum.ScrollingDirection.Y
 			table.insert(Layout.Tabs, elements1)
+			if Ui.FontFailed then
+				Layout:Connect(elements1.DescendantAdded, Ui.ReplaceFont)
+			end
 
 			Layout:Register(elements1, function(Size)
 				local Top = Layout.TopbarHeight or 63
@@ -5880,7 +6026,7 @@ function MacLib:Window(Settings)
 					local confirm = Instance.new("TextButton")
 					confirm.Name = "Confirm"
 					confirm.FontFace = Font.new(
-						"rbxassetid://12187365364",
+						assets.interFont,
 						Enum.FontWeight.Medium,
 						Enum.FontStyle.Normal
 					)
@@ -5914,7 +6060,7 @@ function MacLib:Window(Settings)
 					local cancel = Instance.new("TextButton")
 					cancel.Name = "Cancel"
 					cancel.FontFace = Font.new(
-						"rbxassetid://12187365364",
+						assets.interFont,
 						Enum.FontWeight.Medium,
 						Enum.FontStyle.Normal
 					)
@@ -5972,7 +6118,7 @@ function MacLib:Window(Settings)
 					local paragraphHeader = Instance.new("TextLabel")
 					paragraphHeader.Name = "ParagraphHeader"
 					paragraphHeader.FontFace = Font.new(
-						"rbxassetid://12187365364",
+						assets.interFont,
 						Enum.FontWeight.SemiBold,
 						Enum.FontStyle.Normal
 					)
@@ -6832,6 +6978,9 @@ function MacLib:Window(Settings)
 			end
 
 			local function SelectCurrentTab()
+				if Layout.Destroyed then
+					return
+				end
 				local easetime = 0.15
 
 				if currentTabInstance then
@@ -7699,6 +7848,15 @@ function MacLib:Window(Settings)
 			end)
 		end
 		self.Destroyed = true
+		Ui.Windows[self] = nil
+		local Registry = self.InstanceEntry.Registry
+		local Index = table.find(Registry, self.InstanceEntry)
+		if Index then
+			table.remove(Registry, Index)
+		end
+		table.clear(tabs)
+		currentTabInstance = nil
+		windowState = false
 		for Flag, Option in pairs(self.OwnedOptions) do
 			if MacLib.Options[Flag] == Option then
 				MacLib.Options[Flag] = nil
@@ -7720,6 +7878,10 @@ function MacLib:Window(Settings)
 		table.clear(parts)
 		DepthOfField:Destroy()
 		macLib:Destroy()
+	end
+
+	InstanceEntry.Unload = function()
+		WindowFunctions:Unload()
 	end
 
 	Layout:Connect(macLib.Destroying, function()
@@ -8800,44 +8962,18 @@ function MacLib:Window(Settings)
 		return Out
 	end
 
+	if Layout.Destroyed then
+		return WindowFunctions
+	end
+	Ui.Windows[Layout] = true
+	if Ui.FontFailed then
+		Ui.WatchFonts(Layout)
+	end
+	macLib.Enabled = true
+	windowState = true
 	Layout:QueueAll()
 	Layout:Refresh()
-	macLib.Enabled = false
-
-	local assetList = {}
-	for _, assetId in pairs(assets) do
-		table.insert(assetList, assetId)
-	end
-
-	local OriginalFont = assets.interFont
-	local FontFailed = false
-	local Preloaded = pcall(function()
-		ContentProvider:PreloadAsync(assetList, function(ContentId, Status)
-			if tostring(ContentId) == OriginalFont and Status ~= Enum.AssetFetchStatus.Success then
-				FontFailed = true
-			end
-		end)
-	end)
-	if not Preloaded then
-		FontFailed = true
-	end
-	if FontFailed and not Layout.Destroyed then
-		local Fallback = "rbxasset://fonts/families/GothamSSm.json"
-		assets.interFont = Fallback
-		for _, Object in ipairs(macLib:GetDescendants()) do
-			if Object:IsA("TextLabel") or Object:IsA("TextButton") or Object:IsA("TextBox") then
-				local Current = Object.FontFace
-				if Current and Current.Family == OriginalFont then
-					Object.FontFace = Font.new(Fallback, Current.Weight, Current.Style)
-				end
-			end
-		end
-	end
-	if not Layout.Destroyed then
-		macLib.Enabled = true
-		windowState = true
-		Layout:QueueAll()
-	end
+	Ui.Preload()
 
 	return WindowFunctions
 end
