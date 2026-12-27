@@ -1270,7 +1270,7 @@ function MacLib:Window(Settings)
 		Enum.FontWeight.SemiBold,
 		Enum.FontStyle.Normal
 	)
-	title.Text = Settings.Title
+	title.Text = Settings.Title ~= nil and tostring(Settings.Title) or ""
 	title.TextColor3 = Color3.fromRGB(255, 255, 255)
 	title.RichText = true
 	title.TextSize = 18
@@ -1294,7 +1294,7 @@ function MacLib:Window(Settings)
 		Enum.FontStyle.Normal
 	)
 	subtitle.RichText = true
-	subtitle.Text = Settings.Subtitle
+	subtitle.Text = Settings.Subtitle ~= nil and tostring(Settings.Subtitle) or ""
 	subtitle.RichText = true
 	subtitle.TextColor3 = Color3.fromRGB(255, 255, 255)
 	subtitle.TextSize = 12
