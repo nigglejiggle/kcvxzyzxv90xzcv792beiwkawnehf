@@ -513,7 +513,7 @@ function Ui.WatchFonts(Layout)
 	end
 	Layout.WatchingFonts = true
 	local function Watch(Root)
-		Layout:Connect(Root.DescendantAdded, Ui.ReplaceFont)
+		Layout:Connect(Root.DescendantAdded, Ui.ReplaceFont, nil, true)
 		for _, Object in ipairs(Root:GetDescendants()) do
 			Ui.ReplaceFont(Object)
 		end
@@ -648,13 +648,69 @@ function MacLib:Window(Settings)
 		Size = Vector2.new(868, 650),
 	}
 
-	function Layout:Connect(Signal, Callback, Owner)
+	Layout.Building = {}
+	Layout.ObjectScopes = setmetatable({}, { __mode = "k" })
+	Layout.ControlScopes = setmetatable({}, { __mode = "k" })
+	Layout.ConnectionScopes = {}
+
+	function Layout:CurrentScope()
+		return self.Building[coroutine.running() or self]
+	end
+
+	function Layout:NewScope(Parent)
+		local Scope = {
+			Parent = Parent,
+			Children = {},
+			Connections = {},
+			Entries = {},
+			Objects = {},
+			Controller = {},
+			Cleanup = {},
+			Destroyed = false,
+		}
+		if Parent then
+			Parent.Children[Scope] = true
+		end
+		return Scope
+	end
+
+	function Layout:TrackRoot(Root)
+		local Scope = self:CurrentScope()
+		if Scope and not Scope.Root then
+			Scope.Root = Root
+			self.ObjectScopes[Root] = Scope
+		end
+	end
+
+	function Layout:OwnObject(Object)
+		local Scope = self:CurrentScope()
+		if Scope then
+			table.insert(Scope.Objects, Object)
+			self.ObjectScopes[Object] = Scope
+		end
+	end
+
+	function Layout:OnControlDestroy(Callback)
+		local Scope = self:CurrentScope()
+		if Scope then
+			table.insert(Scope.Cleanup, Callback)
+		end
+	end
+
+	function Layout:Connect(Signal, Callback, Owner, WindowLevel)
 		if self.Destroyed then
+			return nil
+		end
+		local Scope
+		if not WindowLevel then
+			Scope = Owner and self.ObjectScopes[Owner] or self:CurrentScope()
+		end
+		if Scope and Scope.Destroyed then
 			return nil
 		end
 		local Connection
 		Connection = Signal:Connect(function(...)
-			if not self.Destroyed then
+			if not self.Destroyed and not (Scope and Scope.Destroyed) then
 				Callback(...)
 			end
 		end)
@@ -665,6 +721,10 @@ function MacLib:Window(Settings)
 				table.insert(Entry.Connections, Connection)
 			end
 		end
+		if Scope then
+			Scope.Connections[Connection] = true
+			self.ConnectionScopes[Connection] = Scope
+		end
 		return Connection
 	end
 
@@ -672,6 +732,11 @@ function MacLib:Window(Settings)
 		if Connection then
 			Connection:Disconnect()
 			self.Connections[Connection] = nil
+			local Scope = self.ConnectionScopes[Connection]
+			if Scope then
+				Scope.Connections[Connection] = nil
+				self.ConnectionScopes[Connection] = nil
+			end
 		end
 	end
 
@@ -714,6 +779,10 @@ function MacLib:Window(Settings)
 		Entry.Activate = Activate
 		Entry.Order = C.Sequence
 		table.insert(C.Items, Entry)
+		local Scope = self:CurrentScope()
+		if Scope then
+			table.insert(Scope.Controller, Entry)
+		end
 		local Connection
 		Connection = Root.Destroying:Connect(function()
 			local Index = table.find(C.Items, Entry)
@@ -747,6 +816,11 @@ function MacLib:Window(Settings)
 			Priority = Priority or 2,
 		}
 		self.Entries[Root] = Entry
+		local Scope = self.ObjectScopes[Root] or self:CurrentScope()
+		if Scope then
+			Scope.Entries[Root] = true
+			self.ObjectScopes[Root] = Scope
+		end
 
 		local function Changed()
 			Entry.Dirty = true
@@ -855,6 +929,7 @@ function MacLib:Window(Settings)
 				Started = false,
 				Options = Options,
 			}
+			Active.Scope = self.ObjectScopes[Options.Owner or Target]
 			self.ActiveDrag = Active
 			if Input.UserInputType == Enum.UserInputType.Touch and Options.AllowScroll then
 				return
@@ -994,6 +1069,294 @@ function MacLib:Window(Settings)
 	end
 
 	Layout.TouchAreas = {}
+
+	Layout.BindManager = {
+		All = {},
+		ByKey = {},
+		Count = 0,
+		Sequence = 0,
+	}
+
+	do
+		local M = Layout.BindManager
+
+		local function RemoveKey(Entry)
+			local Key = Entry.Key
+			if Key ~= nil then
+				local List = M.ByKey[Key]
+				if List then
+					local Index = table.find(List, Entry)
+					if Index then
+						table.remove(List, Index)
+					end
+					if #List == 0 then
+						M.ByKey[Key] = nil
+					end
+				end
+			end
+			Entry.Key = nil
+		end
+
+		function M.SetKey(Entry, Key)
+			if Entry.Removed or Entry.Key == Key then
+				return
+			end
+			RemoveKey(Entry)
+			Entry.Key = Key
+			if Key ~= nil then
+				local List = M.ByKey[Key]
+				if not List then
+					List = {}
+					M.ByKey[Key] = List
+				end
+				table.insert(List, Entry)
+			end
+		end
+
+		local function Dispatch(Input, Phase, Skip)
+			local List = M.ByKey[Input.KeyCode]
+			if not List then
+				List = M.ByKey[Input.UserInputType]
+			end
+			if not List then
+				return
+			end
+			if #List > 1 then
+				List = table.clone(List)
+			end
+			for _, Entry in ipairs(List) do
+				if not Entry.Removed and Entry ~= Skip then
+					Ui.Callback(Entry[Phase], Input)
+				end
+			end
+		end
+
+		local function Began(Input)
+			local C = Layout.Controller
+			if C.Binding then
+				local Entry = M.All[C.Binding]
+				if Entry then
+					Ui.Callback(Entry.Began, Input)
+				end
+				return
+			end
+			Dispatch(Input, "Began")
+		end
+
+		local function Ended(Input)
+			local C = Layout.Controller
+			local Active = C.Binding and M.All[C.Binding]
+			if Active then
+				Ui.Callback(Active.Ended, Input)
+			end
+			Dispatch(Input, "Ended", Active)
+		end
+
+		function M.Add(Entry, Key)
+			M.Sequence += 1
+			Entry.Order = M.Sequence
+			M.All[Entry.Control] = Entry
+			M.Count += 1
+			M.SetKey(Entry, Key)
+			if not M.BeganConnection then
+				M.BeganConnection = Layout:Connect(UserInputService.InputBegan, Began, nil, true)
+				M.EndedConnection = Layout:Connect(UserInputService.InputEnded, Ended, nil, true)
+				M.FocusConnection = Layout:Connect(UserInputService.WindowFocusReleased, function()
+					for _, Binding in pairs(M.All) do
+						if Binding.Release then
+							Ui.Callback(Binding.Release)
+						end
+					end
+				end, nil, true)
+			end
+		end
+
+		function M.Remove(Entry)
+			if Entry.Removed then
+				return
+			end
+			RemoveKey(Entry)
+			Entry.Removed = true
+			M.All[Entry.Control] = nil
+			M.Count -= 1
+			if M.Count == 0 then
+				Layout:Disconnect(M.BeganConnection)
+				Layout:Disconnect(M.EndedConnection)
+				Layout:Disconnect(M.FocusConnection)
+				M.BeganConnection = nil
+				M.EndedConnection = nil
+				M.FocusConnection = nil
+			end
+		end
+	end
+
+
+	function Layout:DestroyScope(Scope)
+		if not Scope or Scope.Destroyed then
+			return
+		end
+		Scope.Destroyed = true
+		if Scope.Control then
+			Scope.Control.Destroyed = true
+		end
+		for Child in pairs(Scope.Children) do
+			self:DestroyScope(Child)
+		end
+		table.clear(Scope.Children)
+
+		for _, Cleanup in ipairs(Scope.Cleanup) do
+			Ui.Callback(Cleanup)
+		end
+		table.clear(Scope.Cleanup)
+
+		if self.ActiveDrag and self.ActiveDrag.Scope == Scope then
+			self.ActiveDrag.Cancelled = true
+			self.ActiveDrag.Finish = nil
+			self:EndDrag()
+		end
+
+		for Connection in pairs(Scope.Connections) do
+			self:Disconnect(Connection)
+		end
+		table.clear(Scope.Connections)
+
+		for Root in pairs(Scope.Entries) do
+			self:Remove(Root)
+			self.ObjectScopes[Root] = nil
+		end
+		table.clear(Scope.Entries)
+
+		local C = self.Controller
+		for _, Entry in ipairs(Scope.Controller) do
+			local Index = table.find(C.Items, Entry)
+			if Index then
+				table.remove(C.Items, Index)
+			end
+			if C.Current == Entry then
+				C.Current = nil
+				C.Editing = false
+			end
+			if C.Dropdown == Entry then
+				C.Dropdown = nil
+			end
+			if C.ReleaseActivation == Entry then
+				C.ReleaseActivation = nil
+			end
+			for Index = #C.ModalStack, 1, -1 do
+				if C.ModalStack[Index].Previous == Entry then
+					C.ModalStack[Index].Previous = nil
+				end
+			end
+		end
+		table.clear(Scope.Controller)
+
+		local Roots = {}
+		if Scope.Root then
+			table.insert(Roots, Scope.Root)
+		end
+		for _, Object in ipairs(Scope.Objects) do
+			table.insert(Roots, Object)
+		end
+
+		local function Owned(Object)
+			if not Object then
+				return false
+			end
+			for _, Root in ipairs(Roots) do
+				if Object == Root or Object:IsDescendantOf(Root) then
+					return true
+				end
+			end
+			return false
+		end
+
+		for Index = #C.Modals, 1, -1 do
+			local Modal = C.Modals[Index]
+			if Owned(Modal.Root) then
+				table.remove(C.Modals, Index)
+				if C.Modal == Modal then
+					C.Modal = nil
+				end
+				for StackIndex = #C.ModalStack, 1, -1 do
+					if C.ModalStack[StackIndex].Modal == Modal then
+						table.remove(C.ModalStack, StackIndex)
+					end
+				end
+			end
+		end
+
+		for Index = #self.TouchAreas, 1, -1 do
+			if Owned(self.TouchAreas[Index]) then
+				table.remove(self.TouchAreas, Index)
+			end
+		end
+
+		local Control = Scope.Control
+		if Control then
+			local Flag = Scope.Flag
+			if Flag then
+				if MacLib.Options[Flag] == Control then
+					MacLib.Options[Flag] = nil
+				end
+				if self.OwnedOptions[Flag] == Control then
+					self.OwnedOptions[Flag] = nil
+				end
+			end
+			self.ControlScopes[Control] = nil
+		end
+
+		for _, Root in ipairs(Roots) do
+			self.ObjectScopes[Root] = nil
+			Root:Destroy()
+		end
+		table.clear(Scope.Objects)
+
+		if Scope.Parent then
+			Scope.Parent.Children[Scope] = nil
+		end
+		if not self.Destroyed then
+			if C.Active and C.Sync then
+				C.Sync()
+				C.Draw()
+			end
+			self:Queue()
+		end
+	end
+
+	function Layout:BindScope(Scope, Control, Flag)
+		Scope.Control = Control
+		Scope.Flag = Flag
+		self.ControlScopes[Control] = Scope
+
+		local function Destroy()
+			self:DestroyScope(Scope)
+		end
+
+		for Name, Method in pairs(Control) do
+			if type(Method) == "function" and Name ~= "Destroy" and Name ~= "Remove" then
+				Control[Name] = function(...)
+					if Scope.Destroyed then
+						return
+					end
+					return Method(...)
+				end
+			end
+		end
+		Control.Destroy = Destroy
+		Control.Remove = Destroy
+
+		if Scope.Root then
+			local Connection
+			Connection = Scope.Root.Destroying:Connect(function()
+				Connection:Disconnect()
+				Destroy()
+			end)
+			Scope.Connections[Connection] = true
+			self.Connections[Connection] = true
+			self.ConnectionScopes[Connection] = Scope
+		end
+	end
+
 
 	local baseUICorner = Instance.new("UICorner")
 	baseUICorner.Name = "BaseUICorner"
@@ -2385,31 +2748,12 @@ function MacLib:Window(Settings)
 	local binds = {}
 	local wedgeguid = HS:GenerateGUID(true)
 
-	local DepthOfField
-
-	for _,v in pairs(Lighting:GetChildren()) do
-		if not v:IsA("DepthOfFieldEffect") and v:HasTag(".") then
-			DepthOfField = Instance.new('DepthOfFieldEffect')
-			DepthOfField.FarIntensity = 0
-			DepthOfField.FocusDistance = 51.6
-			DepthOfField.InFocusRadius = 50
-			DepthOfField.NearIntensity = 1
-			DepthOfField.Name = HS:GenerateGUID(true)
-			DepthOfField:AddTag(".")
-		elseif v:IsA("DepthOfFieldEffect") and v:HasTag(".") then
-			DepthOfField = v
-		end
-	end
-
-	if not DepthOfField then
-		DepthOfField = Instance.new('DepthOfFieldEffect')
-		DepthOfField.FarIntensity = 0
-		DepthOfField.FocusDistance = 51.6
-		DepthOfField.InFocusRadius = 50
-		DepthOfField.NearIntensity = 1
-		DepthOfField.Name = HS:GenerateGUID(true)
-		DepthOfField:AddTag(".")
-	end
+	local DepthOfField = Instance.new("DepthOfFieldEffect")
+	DepthOfField.FarIntensity = 0
+	DepthOfField.FocusDistance = 51.6
+	DepthOfField.InFocusRadius = 50
+	DepthOfField.NearIntensity = 1
+	DepthOfField.Name = HS:GenerateGUID(true)
 
 	local frame = Instance.new('Frame')
 	frame.Parent = BlurTarget
@@ -2473,7 +2817,11 @@ function MacLib:Window(Settings)
 				p0.Anchored = true
 				p0.CanCollide = false
 				p0.CastShadow = false
+				p0.CanTouch = false
+				p0.CanQuery = false
 				p0.Material = MTREL
+				p0.Transparency = 0.98
+				p0.BrickColor = BrickColor.new("Institutional white")
 				p0.Size = Vector3.new(sz, sz, sz)
 				p0.Name = HS:GenerateGUID(true)
 				local mesh = Instance.new('SpecialMesh', p0)
@@ -2532,49 +2880,75 @@ function MacLib:Window(Settings)
 		return true
 	end
 
+	local BlurCache = {}
+	local BlurVisible = false
+
+	local function HideBlur()
+		if not BlurVisible then
+			return
+		end
+		BlurVisible = false
+		for _, pt in ipairs(parts) do
+			pt.Parent = nil
+		end
+		DepthOfField.Enabled = false
+		DepthOfField.Parent = nil
+		table.clear(BlurCache)
+	end
+
 	local function UpdateOrientation(fetchProps)
 		if not IsVisible(frame) or not acrylicBlur or Layout.Destroyed then
-			for _, pt in pairs(parts) do
-				pt.Parent = nil
-				DepthOfField.Enabled = false
-				DepthOfField.Parent = nil
-			end
+			HideBlur()
 			return
 		end
 		camera = workspace.CurrentCamera or camera
 		if not camera then
+			HideBlur()
 			return
 		end
+
+		local Position = frame.AbsolutePosition
+		local Size = frame.AbsoluteSize
+		local Rotation = 0
+		for _, Parent in ipairs(parents) do
+			Rotation += Parent.Rotation
+		end
+		local CameraFrame = camera.CFrame
+		local FieldOfView = camera.FieldOfView
+		local Viewport = camera.ViewportSize
+		local ZIndex = frame.ZIndex
+
+		if BlurVisible and BlurCache.Camera == camera and BlurCache.CameraFrame == CameraFrame
+			and BlurCache.FieldOfView == FieldOfView and BlurCache.Viewport == Viewport
+			and BlurCache.Position == Position and BlurCache.Size == Size
+			and BlurCache.Rotation == Rotation and BlurCache.ZIndex == ZIndex
+			and parts[1] and parts[1].Parent == camera and DepthOfField.Parent == Lighting then
+			return
+		end
+
 		local Ray = camera:ScreenPointToRay(0, 0)
 		if not Ray or not Ui.IsNumber(Ray.Origin.x) then
 			return
 		end
+		BlurVisible = true
 		if not DepthOfField.Parent then
 			DepthOfField.Parent = Lighting
 		end
-		DepthOfField.Enabled = true
-		local properties = {
-			Transparency = 0.98;
-			BrickColor = BrickColor.new('Institutional white');
-		}
-		local zIndex = 1 - 0.05*frame.ZIndex
+		Ui.Set(DepthOfField, "Enabled", true)
 
-		local tl, br = frame.AbsolutePosition, frame.AbsolutePosition + frame.AbsoluteSize
+		local zIndex = 1 - 0.05 * ZIndex
+		local tl, br = Position, Position + Size
 		local tr, bl = Vector2.new(br.x, tl.y), Vector2.new(tl.x, br.y)
-		do
-			local rot = 0;
-			for _, v in ipairs(parents) do
-				rot = rot + v.Rotation
+		if Rotation ~= 0 and Rotation % 180 ~= 0 then
+			local mid = tl:lerp(br, 0.5)
+			local s, c = math.sin(math.rad(Rotation)), math.cos(math.rad(Rotation))
+			local function Rotate(Point)
+				return Vector2.new(
+					c * (Point.x - mid.x) - s * (Point.y - mid.y) + mid.x,
+					s * (Point.x - mid.x) + c * (Point.y - mid.y) + mid.y
+				)
 			end
-			if rot ~= 0 and rot%180 ~= 0 then
-				local mid = tl:lerp(br, 0.5)
-				local s, c = math.sin(math.rad(rot)), math.cos(math.rad(rot))
-				local vec = tl
-				tl = Vector2.new(c*(tl.x - mid.x) - s*(tl.y - mid.y), s*(tl.x - mid.x) + c*(tl.y - mid.y)) + mid
-				tr = Vector2.new(c*(tr.x - mid.x) - s*(tr.y - mid.y), s*(tr.x - mid.x) + c*(tr.y - mid.y)) + mid
-				bl = Vector2.new(c*(bl.x - mid.x) - s*(bl.y - mid.y), s*(bl.x - mid.x) + c*(bl.y - mid.y)) + mid
-				br = Vector2.new(c*(br.x - mid.x) - s*(br.y - mid.y), s*(br.x - mid.x) + c*(br.y - mid.y)) + mid
-			end
+			tl, tr, bl, br = Rotate(tl), Rotate(tr), Rotate(bl), Rotate(br)
 		end
 		DrawQuad(
 			camera:ScreenPointToRay(tl.x, tl.y, zIndex).Origin,
@@ -2583,16 +2957,20 @@ function MacLib:Window(Settings)
 			camera:ScreenPointToRay(br.x, br.y, zIndex).Origin,
 			parts
 		)
-		if fetchProps then
-			for _, pt in pairs(parts) do
+		for _, pt in ipairs(parts) do
+			if pt.Parent ~= camera then
 				pt.Parent = camera
 			end
-			for propName, propValue in pairs(properties) do
-				for _, pt in pairs(parts) do
-					pt[propName] = propValue
-				end
-			end
 		end
+		BlurVisible = true
+		BlurCache.Camera = camera
+		BlurCache.CameraFrame = CameraFrame
+		BlurCache.FieldOfView = FieldOfView
+		BlurCache.Viewport = Viewport
+		BlurCache.Position = Position
+		BlurCache.Size = Size
+		BlurCache.Rotation = Rotation
+		BlurCache.ZIndex = ZIndex
 	end
 
 	local InitialBlurOk = pcall(UpdateOrientation, true)
@@ -3035,6 +3413,7 @@ function MacLib:Window(Settings)
 
 			function TabFunctions:Section(Settings)
 				local SectionFunctions = {}
+				local SectionScope = Layout:NewScope()
 				local section = Instance.new("Frame")
 				section.Name = "Section"
 				section.AutomaticSize = Enum.AutomaticSize.Y
@@ -3072,6 +3451,8 @@ function MacLib:Window(Settings)
 				sectionUIPadding.PaddingTop = UDim.new(0, 22)
 				sectionUIPadding.Parent = section
 
+				SectionScope.Root = section
+				Layout.ObjectScopes[section] = SectionScope
 				Layout:Register(section, function(Size)
 					local Narrow = Layout.Compact or Size.X < 240
 					Ui.Set(sectionUIPadding, "PaddingLeft", UDim.new(0, Narrow and 12 or 20))
@@ -3091,6 +3472,7 @@ function MacLib:Window(Settings)
 					button.BorderSizePixel = 0
 					button.Size = UDim2.new(1, 0, 0, 38)
 					button.Parent = section
+					Layout:TrackRoot(button)
 
 					local buttonInteract = Instance.new("TextButton")
 					buttonInteract.Name = "ButtonInteract"
@@ -3153,16 +3535,16 @@ function MacLib:Window(Settings)
 						end
 					end
 
-					buttonInteract.MouseEnter:Connect(function()
+					Layout:Connect(buttonInteract.MouseEnter, function()
 						ChangeState("Hover")
 					end)
-					buttonInteract.MouseLeave:Connect(function()
+					Layout:Connect(buttonInteract.MouseLeave, function()
 						ChangeState("Idle")
 					end)
 
 					Layout:TextRow(button, buttonInteract, { Reserved = 25, Minimum = 38, Padding = 12, Touchable = true })
 
-					buttonInteract.MouseButton1Click:Connect(Callback)
+					Layout:Connect(buttonInteract.MouseButton1Click, Callback)
 					Layout:AddController(button, Callback)
 					function ButtonFunctions:UpdateName(Name)
 						buttonInteract.Text = Name
@@ -3189,6 +3571,7 @@ function MacLib:Window(Settings)
 					toggle.BorderSizePixel = 0
 					toggle.Size = UDim2.new(1, 0, 0, 38)
 					toggle.Parent = section
+					Layout:TrackRoot(toggle)
 
 					local toggleName = Instance.new("TextLabel")
 					toggleName.Name = "ToggleName"
@@ -3292,9 +3675,45 @@ function MacLib:Window(Settings)
 						NewState(togglebool, ToggleFunctions.Settings.Callback)
 					end
 
-					toggle1.MouseButton1Click:Connect(Toggle)
+					Layout:Connect(toggle1.MouseButton1Click, Toggle)
 					Layout:AddController(toggle, Toggle)
-					Layout:Row(toggle, toggleName, toggle1, { Width = 41, Height = 21, TouchHeight = 21, Gap = 9 })
+					local ToggleScope = Layout:CurrentScope()
+
+					local function LayoutToggle()
+						if ToggleScope and ToggleScope.Destroyed then
+							return
+						end
+						Layout:Remove(toggle)
+						local Attached = ToggleFunctions.Keybind
+						if Attached and not Attached.Destroyed and Attached.Root.Visible then
+							Layout:Row(toggle, toggleName, toggle1, {
+								Height = 25,
+								TouchHeight = 36,
+								Gap = 9,
+								Stackable = true,
+								GetWidth = function(Width)
+									return math.min(Width, 41 + 8 + Attached.GetWidth(Width))
+								end,
+								GetMinimum = function()
+									return 41 + 8 + 41
+								end,
+								Place = function(X, Y, Width, Height)
+									local BindWidth = math.max(1, Width - 41 - 8)
+									Ui.Set(Attached.Root, "AnchorPoint", Vector2.zero)
+									Ui.Set(Attached.Root, "Position", UDim2.fromOffset(X, Y))
+									Ui.Set(Attached.Root, "Size", UDim2.fromOffset(BindWidth, Height))
+									Ui.Set(toggle1, "AnchorPoint", Vector2.zero)
+									Ui.Set(toggle1, "Position", UDim2.fromOffset(X + Width - 41, Y + math.floor((Height - 21) / 2)))
+									Ui.Set(toggle1, "Size", UDim2.fromOffset(41, 21))
+								end,
+							})
+							Layout:Watch(toggle, Attached.Root:FindFirstChild("BinderBox"), { "Text", "TextSize", "FontFace" })
+						else
+							Layout:Row(toggle, toggleName, toggle1, { Width = 41, Height = 21, TouchHeight = 21, Gap = 9 })
+						end
+						Layout:Queue()
+					end
+					LayoutToggle()
 					do
 						local TouchToggle = Ui.Create("TextButton", {
 							Name = "TouchToggle",
@@ -3304,7 +3723,7 @@ function MacLib:Window(Settings)
 							ZIndex = 3,
 							Visible = Layout.Touch,
 						}, toggle)
-						Layout:Connect(TouchToggle.Activated, Toggle, toggle)
+						Layout:Connect(TouchToggle.Activated, Toggle)
 						table.insert(Layout.TouchAreas, TouchToggle)
 					end
 
@@ -3325,6 +3744,95 @@ function MacLib:Window(Settings)
 						toggle.Visible = State
 					end
 
+					function ToggleFunctions:AddKeybind(Options, BindFlag)
+						if ToggleScope and ToggleScope.Destroyed then
+							return nil
+						end
+						if ToggleFunctions.Keybind then
+							ToggleFunctions.Keybind:Destroy()
+						end
+						local BindSettings = {}
+						if typeof(Options) == "EnumItem" then
+							BindSettings.Default = Options
+						elseif type(Options) == "table" then
+							for Key, Value in pairs(Options) do
+								BindSettings[Key] = Value
+							end
+						end
+						BindSettings.Name = BindSettings.Name or ToggleFunctions.Settings.Name or ""
+						local UserCallback = BindSettings.Callback
+						local UserHeld = BindSettings.onBindHeld
+						local Hold = string.lower(tostring(BindSettings.Mode or "Toggle")) == "hold"
+						local Held = false
+
+						local function Release()
+							if Held then
+								Held = false
+								if togglebool then
+									togglebool = false
+									NewState(false, ToggleFunctions.Settings.Callback)
+								end
+							end
+						end
+
+						BindSettings.Callback = function(Key)
+							if ToggleScope and ToggleScope.Destroyed then
+								return
+							end
+							if Hold then
+								Held = true
+								if not togglebool then
+									togglebool = true
+									NewState(true, ToggleFunctions.Settings.Callback)
+								end
+							else
+								Toggle()
+							end
+							if UserCallback then
+								Ui.Callback(UserCallback, Key)
+							end
+						end
+						BindSettings.onBindHeld = function(State, Key)
+							if not State and Hold then
+								Release()
+							end
+							if UserHeld then
+								Ui.Callback(UserHeld, State, Key)
+							end
+						end
+
+						local Attached = SectionFunctions:Keybind(BindSettings, BindFlag or BindSettings.Flag, {
+							Root = toggle,
+							Scope = ToggleScope,
+							Refresh = LayoutToggle,
+						})
+						if not Attached then
+							return nil
+						end
+						Attached.SetReleaseHandler(Release)
+						Attached.SetReleaseHandler = nil
+						Attached.IgnoreConfig = ToggleFunctions.IgnoreConfig and not (BindFlag or BindSettings.Flag) or BindSettings.IgnoreConfig == true
+						ToggleFunctions.Keybind = Attached
+
+						local AttachedScope = Layout.ControlScopes[Attached]
+						if AttachedScope then
+							table.insert(AttachedScope.Cleanup, function()
+								if ToggleFunctions.Keybind == Attached then
+									ToggleFunctions.Keybind = nil
+									if not Layout.Destroyed and not (ToggleScope and ToggleScope.Destroyed) then
+										LayoutToggle()
+									end
+								end
+							end)
+						end
+						LayoutToggle()
+						return Attached
+					end
+
+					if ToggleFunctions.Settings.Keybind then
+						ToggleFunctions:AddKeybind(ToggleFunctions.Settings.Keybind)
+					end
+
 					if Flag then
 						MacLib.Options[Flag] = ToggleFunctions
 						Layout.OwnedOptions[Flag] = ToggleFunctions
@@ -3343,6 +3851,7 @@ function MacLib:Window(Settings)
 					slider.BorderSizePixel = 0
 					slider.Size = UDim2.new(1, 0, 0, 38)
 					slider.Parent = section
+					Layout:TrackRoot(slider)
 
 					local sliderName = Instance.new("TextLabel")
 					sliderName.Name = "SliderName"
@@ -3576,7 +4085,7 @@ function MacLib:Window(Settings)
 						end
 					end
 
-					sliderValue.FocusLost:Connect(function()
+					Layout:Connect(sliderValue.FocusLost, function()
 						local Text = sliderValue.Text:match("^%s*(.-)%s*$")
 						local Prefix = tostring(Settings.Prefix or "")
 						local Suffix = tostring(Settings.Suffix or "")
@@ -3732,6 +4241,7 @@ function MacLib:Window(Settings)
 					input.BorderSizePixel = 0
 					input.Size = UDim2.new(1, 0, 0, 38)
 					input.Parent = section
+					Layout:TrackRoot(input)
 
 					local inputName = Instance.new("TextLabel")
 					inputName.Name = "InputName"
@@ -3858,7 +4368,7 @@ function MacLib:Window(Settings)
 					})
 					Layout:Watch(input, InputBox, { "Text", "PlaceholderText", "TextSize" })
 
-					InputBox.FocusLost:Connect(function()
+					Layout:Connect(InputBox.FocusLost, function()
 						local inputText = InputBox.Text
 						local filteredText = AcceptedCharacters(inputText)
 						InputBox.Text = filteredText
@@ -3872,7 +4382,7 @@ function MacLib:Window(Settings)
 					InputFunctions.Text = InputBox.Text
 					InputBox.PlaceholderText = InputFunctions.Settings.Placeholder or ""
 
-					InputBox:GetPropertyChangedSignal("Text"):Connect(function()
+					Layout:Connect(InputBox:GetPropertyChangedSignal("Text"), function()
 						InputBox.Text = AcceptedCharacters(InputBox.Text)
 						InputFunctions.Text = InputBox.Text
 						if InputFunctions.Settings.onChanged then
@@ -3914,7 +4424,8 @@ function MacLib:Window(Settings)
 					return InputFunctions
 				end
 
-				function SectionFunctions:Keybind(Settings, Flag)
+				function SectionFunctions:Keybind(Settings, Flag, Attachment)
+					Settings = Settings or {}
 					local KeybindFunctions = { Settings = Settings, IgnoreConfig = false, Class = "Keybind" }
 					local keybind = Instance.new("Frame")
 					keybind.Name = "Keybind"
@@ -3925,11 +4436,12 @@ function MacLib:Window(Settings)
 					keybind.BorderSizePixel = 0
 					keybind.Size = UDim2.new(1, 0, 0, 38)
 					keybind.Parent = section
+					Layout:TrackRoot(keybind)
 
 					local keybindName = Instance.new("TextLabel")
 					keybindName.Name = "KeybindName"
 					keybindName.FontFace = Font.new(assets.interFont)
-					keybindName.Text = KeybindFunctions.Settings.Name
+					keybindName.Text = tostring(KeybindFunctions.Settings.Name or "")
 					keybindName.RichText = true
 					keybindName.TextColor3 = Color3.fromRGB(255, 255, 255)
 					keybindName.TextSize = 13
@@ -4041,13 +4553,13 @@ function MacLib:Window(Settings)
 						end)
 					end
 
-					binderBox.InputBegan:Connect(function(Input)
+					Layout:Connect(binderBox.InputBegan, function(Input)
 						if Ui.IsPress(Input) or Ui.IsControllerButton(Input) then
 							OpenOnActivation = not (Layout.Controller.Binding and Input.UserInputType == Enum.UserInputType.MouseButton1)
 						end
 					end)
 
-					binderBox.Activated:Connect(function()
+					Layout:Connect(binderBox.Activated, function()
 						if OpenOnActivation and not Layout.Controller.Binding then
 							StartBinding()
 						end
@@ -4057,26 +4569,37 @@ function MacLib:Window(Settings)
 						StartBinding()
 					end, { ActivateOnRelease = true })
 
-					Layout:Connect(keybind.Destroying, function()
-						if isBinding then
-							StopBinding()
-						end
-					end)
-
 					binderBox.AutomaticSize = Enum.AutomaticSize.None
-					Layout:Row(keybind, keybindName, binderBox, {
-						Stackable = true,
-						Input = true,
-						Gap = 12,
-						Height = 25,
-						TouchHeight = 36,
-						GetWidth = function(Width)
+					if Attachment then
+						keybindName.Visible = false
+						keybind.AutomaticSize = Enum.AutomaticSize.None
+						keybind.ZIndex = 5
+						binderBox.ZIndex = 5
+						binderBox.AnchorPoint = Vector2.zero
+						binderBox.Position = UDim2.fromScale(0, 0)
+						binderBox.Size = UDim2.fromScale(1, 1)
+						keybind.Parent = Attachment.Root
+						KeybindFunctions.Root = keybind
+						KeybindFunctions.GetWidth = function(Width)
 							return math.min(Width, math.max(41, math.ceil(Layout:Measure(binderBox, nil, binderBox.Text).X) + 16))
-						end,
-					})
-					Layout:Watch(keybind, binderBox, { "Text", "TextSize" })
+						end
+					else
+						Layout:Row(keybind, keybindName, binderBox, {
+							Stackable = true,
+							Input = true,
+							Gap = 12,
+							Height = 25,
+							TouchHeight = 36,
+							GetWidth = function(Width)
+								return math.min(Width, math.max(41, math.ceil(Layout:Measure(binderBox, nil, binderBox.Text).X) + 16))
+							end,
+						})
+						Layout:Watch(keybind, binderBox, { "Text", "TextSize" })
+					end
 
-					Layout:Connect(UserInputService.InputBegan, function(inp)
+					local BindingEntry = { Control = KeybindFunctions }
+
+					BindingEntry.Began = function(inp)
 						local C = Layout.Controller
 						if isBinding then
 							if PendingInput then
@@ -4108,9 +4631,9 @@ function MacLib:Window(Settings)
 								Ui.Callback(KeybindFunctions.Settings.onBindHeld, true, binded)
 							end
 						end
-					end, keybind)
+					end
 
-					Layout:Connect(UserInputService.InputEnded, function(inp)
+					BindingEntry.Ended = function(inp)
 						if isBinding then
 							local Pending = PendingInput
 							if not Pending or Pending.UserInputType ~= inp.UserInputType then
@@ -4125,7 +4648,11 @@ function MacLib:Window(Settings)
 								StopBinding()
 								return
 							end
+							if BindingEntry.Release then
+								BindingEntry.Release()
+							end
 							binded = IsMouse and Pending.UserInputType or Pending.KeyCode
+							Layout.BindManager.SetKey(BindingEntry, binded)
 							StopBinding()
 							if KeybindFunctions.Settings.onBinded then
 								Ui.Callback(KeybindFunctions.Settings.onBinded, binded)
@@ -4137,22 +4664,41 @@ function MacLib:Window(Settings)
 								Ui.Callback(Settings.onBindHeld, false, binded)
 							end
 						end
-					end, keybind)
+					end
 
-					function KeybindFunctions:Bind(Key)
+					Layout.BindManager.Add(BindingEntry, binded)
+					KeybindFunctions.SetReleaseHandler = function(Handler)
+						BindingEntry.Release = Handler
+					end
+
+					Layout:OnControlDestroy(function()
 						if isBinding then
 							StopBinding()
 						end
+						if BindingEntry.Release then
+							BindingEntry.Release()
+						end
+						Layout.BindManager.Remove(BindingEntry)
+					end)
+
+					local function ChangeBind(Key)
+						if isBinding then
+							StopBinding()
+						end
+						if BindingEntry.Release then
+							BindingEntry.Release()
+						end
 						binded = Key
+						Layout.BindManager.SetKey(BindingEntry, Key)
 						UpdateBindingText()
 					end
 
+					function KeybindFunctions:Bind(Key)
+						ChangeBind(Key)
+					end
+
 					function KeybindFunctions:Unbind()
-						if isBinding then
-							StopBinding()
-						end
-						binded = nil
-						UpdateBindingText()
+						ChangeBind(nil)
 					end
 
 					function KeybindFunctions:GetBind()
@@ -4165,6 +4711,9 @@ function MacLib:Window(Settings)
 
 					function KeybindFunctions:SetVisibility(State)
 						keybind.Visible = State
+						if Attachment then
+							Attachment.Refresh()
+						end
 					end
 
 					if Flag then
@@ -4188,6 +4737,7 @@ function MacLib:Window(Settings)
 					dropdown.BorderSizePixel = 0
 					dropdown.Size = UDim2.new(1, 0, 0, 38)
 					dropdown.Parent = section
+					Layout:TrackRoot(dropdown)
 					dropdown.ClipsDescendants = true
 
 					local dropdownUIPadding = Instance.new("UIPadding")
@@ -4666,8 +5216,9 @@ function MacLib:Window(Settings)
 						return DropdownState.Height
 					end
 
+					local DropdownScope = Layout:CurrentScope()
 					local function RefreshDropdown()
-						if DropdownState.Batch then
+						if DropdownState.Batch or (DropdownScope and DropdownScope.Destroyed) then
 							return
 						end
 						local Height = CalculateDropdownSize()
@@ -4684,7 +5235,7 @@ function MacLib:Window(Settings)
 						RefreshDropdown()
 					end
 
-					searchBox:GetPropertyChangedSignal("Text"):Connect(findOption)
+					Layout:Connect(searchBox:GetPropertyChangedSignal("Text"), findOption)
 
 					local uIPadding1 = Instance.new("UIPadding")
 					uIPadding1.Name = "UIPadding"
@@ -4792,7 +5343,7 @@ function MacLib:Window(Settings)
 						RefreshDropdown()
 					end)
 					Layout:Watch(dropdown, dropdownName, { "Text", "TextSize" })
-					interact.MouseButton1Click:Connect(ToggleDropdown)
+					Layout:Connect(interact.MouseButton1Click, ToggleDropdown)
 					Layout:Connect(OptionsList:GetPropertyChangedSignal("CanvasPosition"), function()
 						if DropdownState.Open then
 							DropdownState.Render()
@@ -4877,13 +5428,13 @@ function MacLib:Window(Settings)
 							Checkmark = checkmark,
 						}
 						table.insert(DropdownState.Rows, Row)
-						option.MouseButton1Click:Connect(function()
+						Layout:Connect(option.MouseButton1Click, function()
 							local Data = Row.Data
 							if not Data or not option.Visible or Layout.Destroyed or OptionObjs[Data.Value] ~= Data then
 								return
 							end
 							DropdownState.Choose(Data)
-						end)
+						end, dropdown)
 						return Row
 					end
 
@@ -5237,6 +5788,7 @@ function MacLib:Window(Settings)
 					colorpicker.BorderSizePixel = 0
 					colorpicker.Size = UDim2.new(1, 0, 0, 38)
 					colorpicker.Parent = section
+					Layout:TrackRoot(colorpicker)
 
 					local colorpickerName = Instance.new("TextLabel")
 					colorpickerName.Name = "KeybindName"
@@ -6164,6 +6716,7 @@ function MacLib:Window(Settings)
 					prompt.Parent = colorPicker
 
 					colorPicker.Parent = base
+					Layout:OwnObject(colorPicker)
 
 					Layout:Row(colorpicker, colorpickerName, colorCbg, {
 						Width = 21,
@@ -6439,25 +6992,25 @@ function MacLib:Window(Settings)
 						instance.PlaceholderText = placeholder
 					end
 
-					modifierInputs.Hex.FocusLost:Connect(updateFromHex)
-					modifierInputs.Red.FocusLost:Connect(updateFromRGB)
-					modifierInputs.Green.FocusLost:Connect(updateFromRGB)
-					modifierInputs.Blue.FocusLost:Connect(updateFromRGB)
-					modifierInputs.Alpha.FocusLost:Connect(update)
+					Layout:Connect(modifierInputs.Hex.FocusLost, updateFromHex)
+					Layout:Connect(modifierInputs.Red.FocusLost, updateFromRGB)
+					Layout:Connect(modifierInputs.Green.FocusLost, updateFromRGB)
+					Layout:Connect(modifierInputs.Blue.FocusLost, updateFromRGB)
+					Layout:Connect(modifierInputs.Alpha.FocusLost, update)
 
-					modifierInputs.Hex.Focused:Connect(function()
+					Layout:Connect(modifierInputs.Hex.Focused, function()
 						onFocusEnter(modifierInputs.Hex)
 					end)
-					modifierInputs.Red.Focused:Connect(function()
+					Layout:Connect(modifierInputs.Red.Focused, function()
 						onFocusEnter(modifierInputs.Red)
 					end)
-					modifierInputs.Green.Focused:Connect(function()
+					Layout:Connect(modifierInputs.Green.Focused, function()
 						onFocusEnter(modifierInputs.Green)
 					end)
-					modifierInputs.Blue.Focused:Connect(function()
+					Layout:Connect(modifierInputs.Blue.Focused, function()
 						onFocusEnter(modifierInputs.Blue)
 					end)
-					modifierInputs.Alpha.Focused:Connect(function()
+					Layout:Connect(modifierInputs.Alpha.Focused, function()
 						onFocusEnter(modifierInputs.Alpha)
 					end)
 
@@ -6475,8 +7028,16 @@ function MacLib:Window(Settings)
 					end
 
 					local Transitioning = false
+					local ColorScope = Layout:CurrentScope()
+					local ActiveCanvas
+					Layout:OnControlDestroy(function()
+						if ActiveCanvas then
+							ActiveCanvas:Destroy()
+							ActiveCanvas = nil
+						end
+					end)
 					local function transition(isIn)
-						if Transitioning or Layout.Destroyed then
+						if Transitioning or Layout.Destroyed or (ColorScope and ColorScope.Destroyed) then
 							return false
 						end
 						if isIn == colorPicker.Visible then
@@ -6484,6 +7045,7 @@ function MacLib:Window(Settings)
 						end
 						Transitioning = true
 						local canvas = makeCanvas()
+						ActiveCanvas = canvas
 						local tweenTransparency = isIn and 0 or 1
 						local tweenScale = isIn and 1 or 0.95
 						local stateTransparency = isIn and 1 or 0
@@ -6499,6 +7061,13 @@ function MacLib:Window(Settings)
 						scaleTween:Play()
 						canvasTween.Completed:Wait()
 
+						if Layout.Destroyed or (ColorScope and ColorScope.Destroyed) then
+							canvas:Destroy()
+							ActiveCanvas = nil
+							Transitioning = false
+							return false
+						end
+
 						if not isIn then
 							colorPicker.Visible = false
 							canvas.Visible = false
@@ -6506,6 +7075,7 @@ function MacLib:Window(Settings)
 
 						colorPicker.Parent = base
 						canvas:Destroy()
+						ActiveCanvas = nil
 						Transitioning = false
 						return true
 					end
@@ -6518,7 +7088,7 @@ function MacLib:Window(Settings)
 						return transition(false)
 					end
 
-					interact.MouseButton1Click:Connect(colorpickerIn)
+					Layout:Connect(interact.MouseButton1Click, colorpickerIn)
 					do
 						local ColorTouch = Ui.Create("TextButton", {
 							Name = "ColorTouch",
@@ -6538,7 +7108,7 @@ function MacLib:Window(Settings)
 						table.insert(Layout.TouchAreas, ColorTouch)
 					end
 
-					cancel.MouseButton1Click:Connect(colorpickerOut)
+					Layout:Connect(cancel.MouseButton1Click, colorpickerOut)
 					local function ConfirmColor()
 						if not colorpickerOut() then
 							return
@@ -6560,7 +7130,7 @@ function MacLib:Window(Settings)
 						end
 					end
 
-					confirm.MouseButton1Click:Connect(ConfirmColor)
+					Layout:Connect(confirm.MouseButton1Click, ConfirmColor)
 
 					updateFromSettings()
 
@@ -6693,6 +7263,7 @@ function MacLib:Window(Settings)
 					header.LayoutOrder = 0
 					header.Size = UDim2.fromScale(1, 0)
 					header.Parent = section
+					Layout:TrackRoot(header)
 
 					local uIPadding = Instance.new("UIPadding")
 					uIPadding.Name = "UIPadding"
@@ -6747,6 +7318,7 @@ function MacLib:Window(Settings)
 					label.BorderSizePixel = 0
 					label.Size = UDim2.new(1, 0, 0, 38)
 					label.Parent = section
+					Layout:TrackRoot(label)
 
 					local labelText = Instance.new("TextLabel")
 					labelText.Name = "LabelText"
@@ -6794,6 +7366,7 @@ function MacLib:Window(Settings)
 					subLabel.BorderSizePixel = 0
 					subLabel.Size = UDim2.new(1, 0, 0, 0)
 					subLabel.Parent = section
+					Layout:TrackRoot(subLabel)
 
 					local subLabelText = Instance.new("TextLabel")
 					subLabelText.Name = "SubLabelText"
@@ -6841,6 +7414,7 @@ function MacLib:Window(Settings)
 					paragraph.BorderSizePixel = 0
 					paragraph.Size = UDim2.new(1, 0, 0, 38)
 					paragraph.Parent = section
+					Layout:TrackRoot(paragraph)
 
 					local paragraphHeader = Instance.new("TextLabel")
 					paragraphHeader.Name = "ParagraphHeader"
@@ -6920,6 +7494,7 @@ function MacLib:Window(Settings)
 					divider.Position = UDim2.fromScale(0, 1)
 					divider.Size = UDim2.new(1, 0, 0, 1)
 					divider.Parent = section
+					Layout:TrackRoot(divider)
 
 					local uIPadding = Instance.new("UIPadding")
 					uIPadding.Name = "UIPadding"
@@ -6963,6 +7538,7 @@ function MacLib:Window(Settings)
 					spacer.BorderSizePixel = 0
 					spacer.Position = UDim2.fromScale(0, 1)
 					spacer.Parent = section
+					Layout:TrackRoot(spacer)
 
 					function SpacerFunctions:Remove()
 						spacer:Destroy()
@@ -6973,6 +7549,58 @@ function MacLib:Window(Settings)
 
 					return SpacerFunctions
 				end
+
+				for _, Name in ipairs({
+					"Button", "Toggle", "Slider", "Input", "Keybind", "Dropdown",
+					"Colorpicker", "Header", "Label", "SubLabel", "Paragraph", "Divider", "Spacer",
+				}) do
+					local Constructor = SectionFunctions[Name]
+					SectionFunctions[Name] = function(Self, ControlSettings, Flag, ...)
+						if Layout.Destroyed or SectionScope.Destroyed then
+							error("Cannot add a control to a destroyed section", 2)
+						end
+						local ParentScope = SectionScope
+						local Attachment = ...
+						if Name == "Keybind" and type(Attachment) == "table" and Attachment.Scope then
+							ParentScope = Attachment.Scope
+						end
+						local Scope = Layout:NewScope(ParentScope)
+						local Thread = coroutine.running() or Layout
+						local Previous = Layout.Building[Thread]
+						Layout.Building[Thread] = Scope
+						local Result = table.pack(xpcall(Constructor, Ui.Traceback, Self, ControlSettings, Flag, ...))
+						Layout.Building[Thread] = Previous
+						if not Result[1] then
+							Layout:DestroyScope(Scope)
+							error(Result[2], 0)
+						end
+						local Control = Result[2]
+						if Scope.Destroyed then
+							return Control
+						end
+						Layout:BindScope(Scope, Control, Flag)
+						return Control
+					end
+				end
+
+				function SectionFunctions:Destroy()
+					Layout:DestroyScope(SectionScope)
+				end
+				SectionFunctions.Remove = SectionFunctions.Destroy
+				SectionFunctions.Clear = function()
+					for Child in pairs(SectionScope.Children) do
+						Layout:DestroyScope(Child)
+					end
+				end
+
+				local SectionDestroying
+				SectionDestroying = section.Destroying:Connect(function()
+					SectionDestroying:Disconnect()
+					Layout:DestroyScope(SectionScope)
+				end)
+				SectionScope.Connections[SectionDestroying] = true
+				Layout.Connections[SectionDestroying] = true
+				Layout.ConnectionScopes[SectionDestroying] = SectionScope
 
 				return SectionFunctions
 			end
@@ -8613,18 +9241,34 @@ function MacLib:Window(Settings)
 		return baseUIScale.Scale
 	end
 
-	local ClassParser = {
+	local ClassParser
+	ClassParser = {
 		["Toggle"] = {
 			Save = function(Flag, data)
-				return {
+				local Saved = {
 					type = "Toggle",
 					flag = Flag,
 					state = data.State == true
 				}
+				local Attached = data.Keybind
+				if Attached and not Attached.Destroyed and not Attached.IgnoreConfig then
+					local Bind = ClassParser.Keybind.Save(Flag, Attached)
+					Bind.type = nil
+					Bind.flag = nil
+					Saved.keybind = Bind
+				end
+				return Saved
 			end,
 			Load = function(Flag, data)
-				if MacLib.Options[Flag] and type(data.state) == "boolean" then
-					MacLib.Options[Flag]:UpdateState(data.state)
+				local Option = MacLib.Options[Flag]
+				if Option then
+					local Attached = Option.Keybind
+					if type(data.keybind) == "table" and Attached and not Attached.Destroyed and not Attached.IgnoreConfig then
+						ClassParser.Keybind.Load(Flag, data.keybind, Attached)
+					end
+					if type(data.state) == "boolean" then
+						Option:UpdateState(data.state)
+					end
 				end
 			end
 		},
@@ -8671,8 +9315,8 @@ function MacLib:Window(Settings)
 				end
 				return Saved
 			end,
-			Load = function(Flag, data)
-				local Option = MacLib.Options[Flag]
+			Load = function(Flag, data, DirectOption)
+				local Option = DirectOption or MacLib.Options[Flag]
 				if not Option then
 					return
 				end
