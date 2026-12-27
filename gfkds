@@ -2,7 +2,15 @@ local MacLib = {
 	Options = {},
 	Folder = "Maclib",
 	GetService = function(service)
-		return cloneref and cloneref(game:GetService(service)) or game:GetService(service)
+		local Service = game:GetService(service)
+		local Clone = cloneref or clonereference
+		if type(Clone) == "function" then
+			local Ok, Result = pcall(Clone, Service)
+			if Ok and Result then
+				return Result
+			end
+		end
+		return Service
 	end
 }
 
@@ -24,7 +32,6 @@ local hasGlobalSetting
 local tabs = {}
 local currentTabInstance = nil
 local tabIndex = 0
-local unloaded = false
 
 local assets = {
 	interFont = "rbxassetid://12187365364",
@@ -50,13 +57,41 @@ local function GetGui()
 	newGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	newGui.DisplayOrder = 2147483647
 
-	local parent = RunService:IsStudio()
-		and LocalPlayer:FindFirstChild("PlayerGui")
-		or (gethui and gethui())
-		or (cloneref and cloneref(MacLib.GetService("CoreGui")) or MacLib.GetService("CoreGui"))
+	local function TryParent(GetParent)
+		local Ok = pcall(function()
+			local Parent = GetParent()
+			if Parent then
+				newGui.Parent = Parent
+			end
+		end)
+		return Ok and newGui.Parent ~= nil
+	end
 
-	newGui.Parent = parent
-	return newGui
+	if isStudio then
+		if LocalPlayer and TryParent(function()
+			return LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+		end) then
+			return newGui
+		end
+	else
+		local Protect = protectgui or (type(syn) == "table" and syn.protect_gui)
+		if type(Protect) == "function" then
+			pcall(Protect, newGui)
+		end
+	end
+
+	if type(gethui) == "function" and TryParent(gethui) then
+		return newGui
+	end
+
+	if TryParent(function()
+		return MacLib.GetService("CoreGui")
+	end) then
+		return newGui
+	end
+
+	newGui:Destroy()
+	error("Unable to attach Maclib to gethui or CoreGui", 0)
 end
 
 local Ui = {
@@ -64,6 +99,32 @@ local Ui = {
 	Cache = {},
 	CacheCount = 0,
 }
+
+function Ui.Traceback(Message)
+	return debug.traceback(tostring(Message), 2)
+end
+
+function Ui.ReportError(Message)
+	Ui.LastError = tostring(Message)
+	task.defer(function()
+		error(tostring(Message), 0)
+	end)
+end
+
+function Ui.Callback(Func, ...)
+	if Func == nil then
+		return true
+	end
+	if type(Func) ~= "function" then
+		Ui.ReportError("Callback must be a function")
+		return false
+	end
+	local Success, Message = xpcall(Func, Ui.Traceback, ...)
+	if not Success then
+		Ui.ReportError(Message)
+	end
+	return Success
+end
 
 function Ui.IsNumber(Value)
 	return type(Value) == "number" and Value == Value and Value ~= math.huge and Value ~= -math.huge
@@ -363,7 +424,22 @@ local function Tween(instance, tweeninfo, propertytable)
 end
 
 function MacLib:Window(Settings)
+	Settings = Settings or {}
 	local WindowFunctions = {Settings = Settings}
+	if not LocalPlayer then
+		local Started = os.clock()
+		repeat
+			LocalPlayer = Players.LocalPlayer
+			if LocalPlayer then
+				break
+			end
+			task.wait()
+		until os.clock() - Started >= 10
+		LocalPlayer = LocalPlayer or Players.LocalPlayer
+		if not LocalPlayer then
+			error("Maclib could not find the local player", 0)
+		end
+	end
 	if Settings.AcrylicBlur ~= nil then
 		acrylicBlur = Settings.AcrylicBlur
 	else
@@ -414,6 +490,7 @@ function MacLib:Window(Settings)
 
 	local Layout = {
 		Connections = {},
+		OwnedOptions = {},
 		Entries = {},
 		Tabs = {},
 		RequestedSize = Settings.Size or UDim2.fromOffset(868, 650),
@@ -2199,17 +2276,6 @@ function MacLib:Window(Settings)
 	frame.BackgroundTransparency = 1
 	frame.Name = HS:GenerateGUID(true)
 
-	do
-		local function IsNotNaN(x)
-			return x == x
-		end
-		local continue = IsNotNaN(camera:ScreenPointToRay(0,0).Origin.x)
-		while not continue do
-			RunService.RenderStepped:Wait()
-			continue = IsNotNaN(camera:ScreenPointToRay(0,0).Origin.x)
-		end
-	end
-
 	local DrawQuad; do
 		local acos, max, pi, sqrt = math.acos, math.max, math.pi, math.sqrt
 		local sz = 0.2
@@ -2324,12 +2390,20 @@ function MacLib:Window(Settings)
 	end
 
 	local function UpdateOrientation(fetchProps)
-		if not IsVisible(frame) or not acrylicBlur or unloaded then
+		if not IsVisible(frame) or not acrylicBlur or Layout.Destroyed then
 			for _, pt in pairs(parts) do
 				pt.Parent = nil
 				DepthOfField.Enabled = false
 				DepthOfField.Parent = nil
 			end
+			return
+		end
+		camera = workspace.CurrentCamera or camera
+		if not camera then
+			return
+		end
+		local Ray = camera:ScreenPointToRay(0, 0)
+		if not Ray or not Ui.IsNumber(Ray.Origin.x) then
 			return
 		end
 		if not DepthOfField.Parent then
@@ -2378,15 +2452,24 @@ function MacLib:Window(Settings)
 		end
 	end
 
-	UpdateOrientation(true)
+	local InitialBlurOk = pcall(UpdateOrientation, true)
+	if not InitialBlurOk then
+		acrylicBlur = false
+		base.BackgroundTransparency = 0
+	end
 
 	Layout.UpdateBlur = function()
-		local Enabled = acrylicBlur and not unloaded and not Layout.Destroyed and base.Visible
+		local Enabled = acrylicBlur and not Layout.Destroyed and base.Visible
 		if Enabled then
 			if not Layout.BlurConnection or not Layout.BlurConnection.Connected then
 				Layout.BlurConnection = Layout:Connect(RunService.RenderStepped, function()
-					camera = workspace.CurrentCamera or camera
-					UpdateOrientation(true)
+					local Ok, Message = pcall(UpdateOrientation, true)
+					if not Ok then
+						acrylicBlur = false
+						base.BackgroundTransparency = 0
+						Layout.UpdateBlur()
+						Ui.ReportError(Message)
+					end
 				end)
 			end
 		else
@@ -2525,7 +2608,7 @@ function MacLib:Window(Settings)
 
 			task.spawn(function()
 				if Settings.Callback then
-					Settings.Callback(toggled)
+					Ui.Callback(Settings.Callback, toggled)
 				end
 			end)
 		end)
@@ -2535,7 +2618,7 @@ function MacLib:Window(Settings)
 			Toggle(toggled)
 			task.spawn(function()
 				if Settings.Callback then
-					Settings.Callback(toggled)
+					Ui.Callback(Settings.Callback, toggled)
 				end
 			end)
 		end, {
@@ -2920,7 +3003,7 @@ function MacLib:Window(Settings)
 
 					local function Callback()
 						if ButtonFunctions.Settings.Callback then
-							ButtonFunctions.Settings.Callback()
+							Ui.Callback(ButtonFunctions.Settings.Callback)
 						end
 					end
 
@@ -2944,6 +3027,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = ButtonFunctions
+						Layout.OwnedOptions[Flag] = ButtonFunctions
 					end
 					return ButtonFunctions
 				end
@@ -3051,7 +3135,7 @@ function MacLib:Window(Settings)
 
 						ToggleFunctions.State = State
 						if callback then
-							callback(togglebool)
+							Ui.Callback(callback, togglebool)
 						end
 					end
 
@@ -3097,6 +3181,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = ToggleFunctions
+						Layout.OwnedOptions[Flag] = ToggleFunctions
 					end
 					return ToggleFunctions
 				end
@@ -3317,7 +3402,7 @@ function MacLib:Window(Settings)
 						if not ignorecallback then
 							task.spawn(function()
 								if SliderFunctions.Settings.Callback and not Layout.Destroyed then
-									SliderFunctions.Settings.Callback(Value)
+									Ui.Callback(SliderFunctions.Settings.Callback, Value)
 								end
 							end)
 						end
@@ -3341,7 +3426,7 @@ function MacLib:Window(Settings)
 					end
 					local function FinishSlider(Cancelled)
 						if not Cancelled and SliderFunctions.Settings.onInputComplete then
-							SliderFunctions.Settings.onInputComplete(finalValue)
+							Ui.Callback(SliderFunctions.Settings.onInputComplete, finalValue)
 						end
 					end
 
@@ -3375,7 +3460,7 @@ function MacLib:Window(Settings)
 						end
 
 						if SliderFunctions.Settings.onInputComplete then
-							SliderFunctions.Settings.onInputComplete(finalValue)
+							Ui.Callback(SliderFunctions.Settings.onInputComplete, finalValue)
 						end
 					end)
 
@@ -3463,7 +3548,7 @@ function MacLib:Window(Settings)
 							end
 							SetValue(math.clamp(finalValue + Direction * Step, Minimum, Maximum))
 							if SliderFunctions.Settings.onInputComplete then
-								SliderFunctions.Settings.onInputComplete(finalValue)
+								Ui.Callback(SliderFunctions.Settings.onInputComplete, finalValue)
 							end
 						end,
 					})
@@ -3485,6 +3570,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = SliderFunctions
+						Layout.OwnedOptions[Flag] = SliderFunctions
 					end
 					return SliderFunctions
 				end
@@ -3597,7 +3683,15 @@ function MacLib:Window(Settings)
 					local AcceptedCharacters
 
 					if type(InputFunctions.Settings.AcceptedCharacters) == "function" then
-						AcceptedCharacters = InputFunctions.Settings.AcceptedCharacters
+						local Filter = InputFunctions.Settings.AcceptedCharacters
+						AcceptedCharacters = function(Text)
+							local Ok, Result = xpcall(Filter, Ui.Traceback, Text)
+							if Ok and type(Result) == "string" then
+								return Result
+							end
+							Ui.ReportError(Ok and "Input filter must return a string" or Result)
+							return Text
+						end
 					else
 						AcceptedCharacters = CharacterSubs[InputFunctions.Settings.AcceptedCharacters] or CharacterSubs.All
 					end
@@ -3624,7 +3718,7 @@ function MacLib:Window(Settings)
 						InputBox.Text = filteredText
 						task.spawn(function()
 							if InputFunctions.Settings.Callback then
-								InputFunctions.Settings.Callback(filteredText)
+								Ui.Callback(InputFunctions.Settings.Callback, filteredText)
 							end
 						end)
 					end)
@@ -3634,10 +3728,10 @@ function MacLib:Window(Settings)
 
 					InputBox:GetPropertyChangedSignal("Text"):Connect(function()
 						InputBox.Text = AcceptedCharacters(InputBox.Text)
-						if InputFunctions.Settings.onChanged then
-							InputFunctions.Settings.onChanged(InputBox.Text)
-						end
 						InputFunctions.Text = InputBox.Text
+						if InputFunctions.Settings.onChanged then
+							Ui.Callback(InputFunctions.Settings.onChanged, InputBox.Text)
+						end
 					end)
 
 					function InputFunctions:UpdateName(Name)
@@ -3662,13 +3756,14 @@ function MacLib:Window(Settings)
 						InputFunctions.Text = filteredText
 						task.spawn(function()
 							if InputFunctions.Settings.Callback then
-								InputFunctions.Settings.Callback(filteredText)
+								Ui.Callback(InputFunctions.Settings.Callback, filteredText)
 							end
 						end)
 					end
 
 					if Flag then
 						MacLib.Options[Flag] = InputFunctions
+						Layout.OwnedOptions[Flag] = InputFunctions
 					end
 					return InputFunctions
 				end
@@ -3861,10 +3956,10 @@ function MacLib:Window(Settings)
 						local Navigating = C.Active and Ui.IsController(inp) and (C.NavigationKeys and C.NavigationKeys[inp.KeyCode])
 						if not Navigating and binded ~= nil and not Typing and (inp.KeyCode == binded or inp.UserInputType == binded) then
 							if KeybindFunctions.Settings.Callback then
-								KeybindFunctions.Settings.Callback(binded)
+								Ui.Callback(KeybindFunctions.Settings.Callback, binded)
 							end
 							if KeybindFunctions.Settings.onBindHeld then
-								KeybindFunctions.Settings.onBindHeld(true, binded)
+								Ui.Callback(KeybindFunctions.Settings.onBindHeld, true, binded)
 							end
 						end
 					end, keybind)
@@ -3887,13 +3982,13 @@ function MacLib:Window(Settings)
 							binded = IsMouse and Pending.UserInputType or Pending.KeyCode
 							StopBinding()
 							if KeybindFunctions.Settings.onBinded then
-								KeybindFunctions.Settings.onBinded(binded)
+								Ui.Callback(KeybindFunctions.Settings.onBinded, binded)
 							end
 							return
 						end
 						if binded ~= nil and (inp.KeyCode == binded or inp.UserInputType == binded) then
 							if Settings.onBindHeld then
-								Settings.onBindHeld(false, binded)
+								Ui.Callback(Settings.onBindHeld, false, binded)
 							end
 						end
 					end, keybind)
@@ -3928,6 +4023,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = KeybindFunctions
+						Layout.OwnedOptions[Flag] = KeybindFunctions
 					end
 
 					return KeybindFunctions
@@ -4666,11 +4762,11 @@ function MacLib:Window(Settings)
 									Return[opt] = true
 								end
 								if DropdownFunctions.Settings.Callback then
-									DropdownFunctions.Settings.Callback(Return)
+									Ui.Callback(DropdownFunctions.Settings.Callback, Return)
 								end
 							else
 								if DropdownFunctions.Settings.Callback then
-									DropdownFunctions.Settings.Callback(newSelected and v or nil)
+									Ui.Callback(DropdownFunctions.Settings.Callback, newSelected and v or nil)
 								end
 							end
 						end)
@@ -4800,9 +4896,9 @@ function MacLib:Window(Settings)
 								for _, opt in ipairs(selectedOptions) do
 									Return[opt] = true
 								end
-								DropdownFunctions.Settings.Callback(Return)
+								Ui.Callback(DropdownFunctions.Settings.Callback, Return)
 							else
-								DropdownFunctions.Settings.Callback(selectedOptions[1] or nil)
+								Ui.Callback(DropdownFunctions.Settings.Callback, selectedOptions[1] or nil)
 							end
 						end
 					end
@@ -4956,6 +5052,16 @@ function MacLib:Window(Settings)
 						end
 					end
 
+					function DropdownFunctions:SetOpen(State)
+						if Layout.Destroyed or db then
+							return DropdownState.Open == true
+						end
+						if (State == true) ~= dropped then
+							ToggleDropdown()
+						end
+						return DropdownState.Open == true
+					end
+
 					function DropdownFunctions:IsOption(optionName)
 						if not optionName then return end
 						return OptionObjs[optionName] ~= nil
@@ -4963,6 +5069,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = DropdownFunctions
+						Layout.OwnedOptions[Flag] = DropdownFunctions
 					end
 
 					return DropdownFunctions
@@ -6302,7 +6409,7 @@ function MacLib:Window(Settings)
 
 						if ColorpickerFunctions.Settings.Callback then
 							task.spawn(function()
-								ColorpickerFunctions.Settings.Callback(ColorpickerFunctions.Color, isAlpha and ColorpickerFunctions.Alpha)
+								Ui.Callback(ColorpickerFunctions.Settings.Callback, ColorpickerFunctions.Color, isAlpha and ColorpickerFunctions.Alpha)
 							end)
 						end
 					end
@@ -6409,7 +6516,7 @@ function MacLib:Window(Settings)
 
 						if ColorpickerFunctions.Settings.Callback then
 							task.spawn(function()
-								ColorpickerFunctions.Settings.Callback(ColorpickerFunctions.Color, isAlpha and ColorpickerFunctions.Alpha)
+								Ui.Callback(ColorpickerFunctions.Settings.Callback, ColorpickerFunctions.Color, isAlpha and ColorpickerFunctions.Alpha)
 							end)
 						end
 					end
@@ -6422,6 +6529,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = ColorpickerFunctions
+						Layout.OwnedOptions[Flag] = ColorpickerFunctions
 					end
 					return ColorpickerFunctions
 				end
@@ -6476,6 +6584,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = HeaderFunctions
+						Layout.OwnedOptions[Flag] = HeaderFunctions
 					end
 					return HeaderFunctions
 				end
@@ -6522,6 +6631,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = LabelFunctions
+						Layout.OwnedOptions[Flag] = LabelFunctions
 					end
 					return LabelFunctions
 				end
@@ -6568,6 +6678,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = SubLabelFunctions
+						Layout.OwnedOptions[Flag] = SubLabelFunctions
 					end
 					return SubLabelFunctions
 				end
@@ -6644,6 +6755,7 @@ function MacLib:Window(Settings)
 
 					if Flag then
 						MacLib.Options[Flag] = ParagraphFunctions
+						Layout.OwnedOptions[Flag] = ParagraphFunctions
 					end
 					return ParagraphFunctions
 				end
@@ -6780,8 +6892,8 @@ function MacLib:Window(Settings)
 			function TabFunctions:InsertConfigSection(Side)
 				local configSection = TabFunctions:Section({ Side = "Left" })
 
-				if isStudio then
-					configSection:Label({Text = "Config system unavailable. (Environment isStudio)"})
+				if isStudio or not (writefile and readfile and isfile and isfolder and makefolder and listfiles) then
+					configSection:Label({Text = "Config system unavailable."})
 					return "Config system unavailable."
 				end
 
@@ -6889,20 +7001,42 @@ function MacLib:Window(Settings)
 					Name = "Set as autoload",
 					Callback = function()
 						local name = configSelection.Value
-						writefile(MacLib.Folder .. "/settings/autoload.txt", name)
-						autoloadLabel:UpdateName("Autoload config: " .. name)
+						local File, Message = Layout.ConfigPath(name)
+						local Ok = false
+						if File then
+							Ok, Message = pcall(function()
+								if not isfile(File) then
+									error("Invalid file")
+								end
+								writefile(MacLib.Folder .. "/settings/autoload.txt", tostring(name))
+							end)
+						end
+						if not Ok then
+							WindowFunctions:Notify({
+								Title = "Interface",
+								Description = "Unable to set autoload config: " .. tostring(Message),
+							})
+							return
+						end
+						autoloadLabel:UpdateName("Autoload config: " .. tostring(name))
 						WindowFunctions:Notify({
 							Title = "Interface",
-							Description = string.format("Set %q as autoload", name),
+							Description = string.format("Set %q as autoload", tostring(name)),
 						})
 					end,
 				})
 
 				autoloadLabel = configSection:Label({Text = "Autoload config: None"})
 
-				if isfile(MacLib.Folder .. "/settings/autoload.txt") then
-					local name = readfile(MacLib.Folder .. "/settings/autoload.txt")
-					autoloadLabel:UpdateName("Autoload config: " .. name)
+				local Ok, Name = pcall(function()
+					local File = MacLib.Folder .. "/settings/autoload.txt"
+					if isfile(File) then
+						return readfile(File)
+					end
+					return nil
+				end)
+				if Ok and type(Name) == "string" and Name ~= "" then
+					autoloadLabel:UpdateName("Autoload config: " .. Name)
 				end
 			end
 
@@ -7106,7 +7240,7 @@ function MacLib:Window(Settings)
 			interactable.MouseButton1Click:Connect(function()
 				NotificationFunctions:Cancel()
 				if Settings.Callback then
-					task.spawn(Settings.Callback)
+					task.spawn(Ui.Callback, Settings.Callback)
 				end
 			end)
 		end
@@ -7441,7 +7575,7 @@ function MacLib:Window(Settings)
 			local function ActivateDialog()
 				if dialogCanvas.GroupTransparency ~= 0 then return end
 				if v.Callback then
-					v.Callback()
+					Ui.Callback(v.Callback)
 				end
 
 				dialogOut()
@@ -7541,16 +7675,10 @@ function MacLib:Window(Settings)
 			return
 		end
 		Layout.Unloading = true
-		local Success, Error = true, nil
 		if onUnloadCallback then
-			Success, Error = xpcall(onUnloadCallback, function(Message)
-				return Message
-			end)
+			Ui.Callback(onUnloadCallback)
 		end
 		Layout:Cleanup()
-		if not Success then
-			error(Error, 0)
-		end
 	end
 
 	function Layout:Cleanup()
@@ -7558,18 +7686,25 @@ function MacLib:Window(Settings)
 			return
 		end
 		if self.Controller.CancelBinding then
-			self.Controller.CancelBinding()
+			Ui.Callback(self.Controller.CancelBinding)
 		end
 		if self.Controller.Stop then
-			self.Controller.Stop()
+			Ui.Callback(self.Controller.Stop)
 		end
 		if self.ActiveDrag then
 			self.ActiveDrag.Cancelled = true
 			self.ActiveDrag.Finish = nil
-			self:EndDrag()
+			Ui.Callback(function()
+				self:EndDrag()
+			end)
 		end
 		self.Destroyed = true
-		unloaded = true
+		for Flag, Option in pairs(self.OwnedOptions) do
+			if MacLib.Options[Flag] == Option then
+				MacLib.Options[Flag] = nil
+			end
+		end
+		table.clear(self.OwnedOptions)
 		for Connection in pairs(self.Connections) do
 			Connection:Disconnect()
 		end
@@ -8443,8 +8578,11 @@ function MacLib:Window(Settings)
 				end
 
 				if MacLib.Options[Flag] and data.color then
+					if type(data.color) ~= "string" or not string.match(data.color, "^#%x%x%x%x%x%x$") then
+						error("Invalid saved color", 0)
+					end
 					MacLib.Options[Flag]:SetColor(HexToColor3(data.color))
-					if data.alpha then
+					if Ui.IsNumber(data.alpha) then
 						MacLib.Options[Flag]:SetAlpha(data.alpha)
 					end
 				end
@@ -8452,132 +8590,214 @@ function MacLib:Window(Settings)
 		}
 	}
 
-	local function BuildFolderTree()
-		if isStudio or not (isfolder and makefolder) then return "Config system unavailable." end
-
-		local paths = {
-			MacLib.Folder,
-			MacLib.Folder .. "/settings"
-		}
-
-		for i = 1, #paths do
-			local str = paths[i]
-			if not isfolder(str) then
-				makefolder(str)
-			end
+	function Layout.ConfigPath(Path)
+		if Path == nil or Path == false then
+			return nil, "Please select a config file."
 		end
+		if type(Path) == "number" then
+			Path = tostring(Path)
+		end
+		if type(Path) ~= "string" or string.match(Path, "^%s*$") then
+			return nil, "Invalid config name."
+		end
+		if Path == "." or Path == ".." or string.find(Path, '[<>:"/\\|%?%*%c]') then
+			return nil, "Invalid config name."
+		end
+		return MacLib.Folder .. "/settings/" .. Path .. ".json", Path
+	end
+
+	local function BuildFolderTree()
+		if isStudio or not (isfolder and makefolder) then
+			return false, "Config system unavailable."
+		end
+		local Ok, Message = pcall(function()
+			for _, Folder in ipairs({ MacLib.Folder, MacLib.Folder .. "/settings" }) do
+				if not isfolder(Folder) then
+					makefolder(Folder)
+				end
+			end
+		end)
+		if not Ok then
+			return false, "Unable to create config folder: " .. tostring(Message)
+		end
+		return true
 	end
 
 	function MacLib:LoadAutoLoadConfig()
-		if isStudio or not (isfile and readfile) then return "Config system unavailable." end
-
-		if isfile(MacLib.Folder .. "/settings/autoload.txt") then
-			local name = readfile(MacLib.Folder .. "/settings/autoload.txt")
-
-			local suc, err = MacLib:LoadConfig(name)
-			if not suc then
-				WindowFunctions:Notify({
-					Title = "Interface",
-					Description = "Error loading autoload config: " .. tostring(err)
-				})
-				return
+		if isStudio or not (isfile and readfile) then
+			return false, "Config system unavailable."
+		end
+		local Ok, Name = pcall(function()
+			local File = MacLib.Folder .. "/settings/autoload.txt"
+			if isfile(File) then
+				return readfile(File)
 			end
-
+			return nil
+		end)
+		if Ok and Name == nil then
+			return false
+		end
+		local Success, Message = false, Name
+		if Ok then
+			Success, Message = MacLib:LoadConfig(Name)
+		end
+		if not Success then
 			WindowFunctions:Notify({
 				Title = "Interface",
-				Description = string.format("Autoloaded config: %q", name),
+				Description = "Error loading autoload config: " .. tostring(Message),
 			})
+			return false, Message
 		end
+		WindowFunctions:Notify({
+			Title = "Interface",
+			Description = string.format("Autoloaded config: %q", tostring(Name)),
+		})
+		return true
 	end
 
 	function MacLib:SetFolder(Folder)
-		if isStudio then return "Config system unavailable." end
-
-		MacLib.Folder = Folder;
-		BuildFolderTree()
+		if type(Folder) ~= "string" or Folder == "" then
+			return false, "Invalid config folder."
+		end
+		if isStudio then
+			return false, "Config system unavailable."
+		end
+		MacLib.Folder = Folder
+		return BuildFolderTree()
 	end
 
 	function MacLib:SaveConfig(Path)
-		if isStudio or not writefile then return "Config system unavailable." end
-
-		if (not Path) then
-			return false, "Please select a config file."
+		if isStudio or not writefile then
+			return false, "Config system unavailable."
 		end
-
-		local fullPath = MacLib.Folder .. "/settings/" .. Path .. ".json"
-
-		local data = {
-			objects = {}
-		}
-
-		for flag, option in next, MacLib.Options do
-			if not ClassParser[option.Class] then continue end
-			if option.IgnoreConfig then continue end
-
-			table.insert(data.objects, ClassParser[option.Class].Save(flag, option))
+		local File, Message = Layout.ConfigPath(Path)
+		if not File then
+			return false, Message
 		end
-
-		local success, encoded = pcall(HttpService.JSONEncode, HttpService, data)
-		if not success then
-			return false, "Unable to encode into JSON data"
+		local Data = { objects = {} }
+		local Success, Encoded = pcall(function()
+			for Flag, Option in next, MacLib.Options do
+				local Parser = ClassParser[Option.Class]
+				if Parser and not Option.IgnoreConfig then
+					table.insert(Data.objects, Parser.Save(Flag, Option))
+				end
+			end
+			return HttpService:JSONEncode(Data)
+		end)
+		if not Success then
+			return false, "Unable to encode into JSON data: " .. tostring(Encoded)
 		end
-
-		writefile(fullPath, encoded)
+		if isfolder and makefolder then
+			local Created, FolderError = BuildFolderTree()
+			if not Created then
+				return false, FolderError
+			end
+		end
+		local Written, WriteError = pcall(writefile, File, Encoded)
+		if not Written then
+			return false, "Unable to write config: " .. tostring(WriteError)
+		end
 		return true
 	end
 
 	function MacLib:LoadConfig(Path)
-		if isStudio or not (isfile and readfile) then return "Config system unavailable." end
-
-		if (not Path) then
-			return false, "Please select a config file."
+		if isStudio or not (isfile and readfile) then
+			return false, "Config system unavailable."
+		end
+		local File, Message = Layout.ConfigPath(Path)
+		if not File then
+			return false, Message
+		end
+		local ReadOk, Content = pcall(function()
+			if not isfile(File) then
+				error("Invalid file", 0)
+			end
+			return readfile(File)
+		end)
+		if not ReadOk then
+			return false, "Unable to read config: " .. tostring(Content)
+		end
+		local Success, Decoded = pcall(HttpService.JSONDecode, HttpService, Content)
+		if not Success then
+			return false, "Unable to decode JSON data."
+		end
+		if type(Decoded) ~= "table" or type(Decoded.objects) ~= "table" then
+			return false, "Invalid config data."
 		end
 
-		local file = MacLib.Folder .. "/settings/" .. Path .. ".json"
-		if not isfile(file) then return false, "Invalid file" end
-
-		local success, decoded = pcall(HttpService.JSONDecode, HttpService, readfile(file))
-		if not success then return false, "Unable to decode JSON data." end
-
-		for _, option in next, decoded.objects do
-			if ClassParser[option.type] then
-				task.spawn(function()
-					ClassParser[option.type].Load(option.flag, option)
-				end)
+		local Failures = {}
+		local function LoadEntry(Entry)
+			if type(Entry) ~= "table" or type(Entry.type) ~= "string" then
+				table.insert(Failures, "Invalid config entry")
+				return
+			end
+			if Entry.flag == nil then
+				table.insert(Failures, "Invalid config entry")
+				return
+			end
+			local Parser = ClassParser[Entry.type]
+			local Option = MacLib.Options[Entry.flag]
+			if not Parser or not Option or Option.IgnoreConfig then
+				return
+			end
+			if Option.Class ~= Entry.type then
+				table.insert(Failures, tostring(Entry.flag) .. ": mismatched control type")
+				return
+			end
+			local Ok, LoadError = xpcall(Parser.Load, Ui.Traceback, Entry.flag, Entry)
+			if not Ok then
+				table.insert(Failures, tostring(Entry.flag) .. ": " .. tostring(LoadError))
 			end
 		end
 
+		for _, Entry in ipairs(Decoded.objects) do
+			if Layout.Destroyed then
+				return false, "Window has been unloaded."
+			end
+			if type(Entry) ~= "table" or Entry.type ~= "Toggle" then
+				LoadEntry(Entry)
+			end
+		end
+		for _, Entry in ipairs(Decoded.objects) do
+			if Layout.Destroyed then
+				return false, "Window has been unloaded."
+			end
+			if type(Entry) == "table" and Entry.type == "Toggle" then
+				LoadEntry(Entry)
+			end
+		end
+
+		if #Failures > 0 then
+			return false, "Unable to load some config values: " .. table.concat(Failures, "; ")
+		end
 		return true
 	end
 
 	function MacLib:RefreshConfigList()
-		if isStudio or not (isfolder and listfiles) then return "Config system unavailable." end
-
-		local list = (isfolder(MacLib.Folder) and isfolder(MacLib.Folder .. "/settings")) and listfiles(MacLib.Folder .. "/settings") or {}
-
-		local out = {}
-		for i = 1, #list do
-			local file = list[i]
-			if file:sub(-5) == ".json" then
-				local pos = file:find(".json", 1, true)
-				local start = pos
-
-				local char = file:sub(pos, pos)
-				while char ~= "/" and char ~= "\\" and char ~= "" do
-					pos = pos - 1
-					char = file:sub(pos, pos)
-				end
-
-				if char == "/" or char == "\\" then
-					local name = file:sub(pos + 1, start - 1)
-					if name ~= "options" then
-						table.insert(out, name)
-					end
+		if isStudio or not (isfolder and listfiles) then
+			return {}
+		end
+		local Ok, List = pcall(function()
+			local Folder = MacLib.Folder .. "/settings"
+			if isfolder(Folder) then
+				return listfiles(Folder)
+			end
+			return {}
+		end)
+		local Out = {}
+		if not Ok or type(List) ~= "table" then
+			return Out
+		end
+		for _, File in ipairs(List) do
+			if type(File) == "string" then
+				local Name = string.match(File, "([^/\\]+)%.json$")
+				if Name and Name ~= "options" then
+					table.insert(Out, Name)
 				end
 			end
 		end
-
-		return out
+		table.sort(Out)
+		return Out
 	end
 
 	Layout:QueueAll()
@@ -8589,9 +8809,30 @@ function MacLib:Window(Settings)
 		table.insert(assetList, assetId)
 	end
 
-	pcall(function()
-		ContentProvider:PreloadAsync(assetList)
+	local OriginalFont = assets.interFont
+	local FontFailed = false
+	local Preloaded = pcall(function()
+		ContentProvider:PreloadAsync(assetList, function(ContentId, Status)
+			if tostring(ContentId) == OriginalFont and Status ~= Enum.AssetFetchStatus.Success then
+				FontFailed = true
+			end
+		end)
 	end)
+	if not Preloaded then
+		FontFailed = true
+	end
+	if FontFailed and not Layout.Destroyed then
+		local Fallback = "rbxasset://fonts/families/GothamSSm.json"
+		assets.interFont = Fallback
+		for _, Object in ipairs(macLib:GetDescendants()) do
+			if Object:IsA("TextLabel") or Object:IsA("TextButton") or Object:IsA("TextBox") then
+				local Current = Object.FontFace
+				if Current and Current.Family == OriginalFont then
+					Object.FontFace = Font.new(Fallback, Current.Weight, Current.Style)
+				end
+			end
+		end
+	end
 	if not Layout.Destroyed then
 		macLib.Enabled = true
 		windowState = true
